@@ -1,58 +1,118 @@
-//! Hardware abstraction. The sequencer talks to real and simulated rigs
-//! through this trait, so adding a new pump model is a new impl rather
-//! than touching control logic.
+//! Hardware abstraction. The sequencer and the manual controls talk to the
+//! real rig and the simulator through this trait, so control logic never
+//! depends on which one is running.
+//!
+//! The rig (Agilent), with every valve fitted:
+//!
+//!   chamber ──[gate valve]── turbo ──[backing valve]──┐
+//!      │                                              ├── scroll pump
+//!      └──────────────[roughing valve]────────────────┘
+//!      └──[vent valve]── N2 / air
+//!
+//! Valves are optional (Settings: `*_drive`). Without a roughing valve the
+//! chamber is roughed through the stopped turbo with the gate open -- the
+//! Aachen SA-8 VP, which has only the gate ("turbo valve") and vent valves.
+//!
+//! One full-range gauge (e.g. FRG-700) on the chamber, read through an
+//! AGC-100 or XGS-600 gauge controller.
 
 pub mod demo;
 pub mod real;
 
 use crate::state::TurboState;
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 
-/// Names exposed at the hardware layer. The sequencer issues these by name;
-/// the impl maps them onto whatever physical relay / parameter actually
-/// drives them on this profile.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Valve {
-    /// Roughing (chamber → backing pump). HiPace 1200 profile = V1; HiPace 800 = backing valve.
+    /// Chamber → scroll pump, for roughing the chamber before the turbo starts.
     Roughing,
-    /// Foreline (turbo → backing pump). HiPace 1200 = V2; HiPace 800 = backing-side accessory relay.
-    Foreline,
-    /// Vent (atmospheric/N2 in). HiPace 1200 = V3; HiPace 800 = vent valve.
-    Vent,
-    /// High-vacuum gate (chamber → turbo). HiPace 1200 doesn't have a separate gate — leave
-    /// no-op. HiPace 800 = gate valve.
+    /// Turbo exhaust → scroll pump (the foreline).
+    Backing,
+    /// Chamber → turbo inlet (high-vacuum gate).
     Gate,
+    /// Admits N2 / air to the chamber.
+    Vent,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct PressureReading {
-    /// Pirani gauge in mbar, None if over/under-range or absent.
-    pub pirani_mbar: Option<f64>,
-    /// Ion gauge in mbar, None for Pirani-only profiles or when off.
-    pub ion_mbar:    Option<f64>,
+impl Valve {
+    pub const ALL: [Valve; 4] = [Valve::Roughing, Valve::Backing, Valve::Gate, Valve::Vent];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Valve::Roughing => "Roughing valve",
+            Valve::Backing  => "Backing valve",
+            Valve::Gate     => "Gate valve",
+            Valve::Vent     => "Vent valve",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TurboReading {
-    pub speed_pct:  f64,
-    pub current_a:  f64,
-    pub temp_c:     Option<f64>,
-    pub state:      TurboState,
-    pub powered:    bool,
+    pub speed_pct: f64,
+    pub current_a: f64,
+    pub temp_c:    Option<f64>,
+    pub state:     TurboState,
+    /// The controller has been told to run (start command given).
+    pub powered:   bool,
+    /// Set on the one reading where a soft start the app gave reached full
+    /// speed: the pump's first-run soft start is then done.
+    pub soft_start_completed: bool,
 }
 
-/// All control + sensing the sequencer needs. Impls must be Send + Sync so
-/// the async sequencer task can hold &dyn Hardware across awaits.
+/// What the pumps and valves were last set to.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct Outputs {
+    pub scroll_on: bool,
+    pub roughing:  bool,
+    pub backing:   bool,
+    pub gate:      bool,
+    pub vent:      bool,
+    /// Valves whose position the app does not know: real hardware has no
+    /// position feedback, so a valve is unknown until the app has commanded
+    /// it, and again after a command that failed or went unanswered.
+    pub unknown:   ValveFlags,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct ValveFlags {
+    pub roughing: bool,
+    pub backing:  bool,
+    pub gate:     bool,
+    pub vent:     bool,
+}
+
+impl ValveFlags {
+    pub fn get(&self, v: Valve) -> bool {
+        match v { Valve::Roughing => self.roughing, Valve::Backing => self.backing, Valve::Gate => self.gate, Valve::Vent => self.vent }
+    }
+    pub fn set(&mut self, v: Valve, on: bool) {
+        match v { Valve::Roughing => self.roughing = on, Valve::Backing => self.backing = on, Valve::Gate => self.gate = on, Valve::Vent => self.vent = on }
+    }
+}
+
+impl Outputs {
+    /// Last commanded open (meaningless while unknown).
+    pub fn is_open(&self, v: Valve) -> bool {
+        match v { Valve::Roughing => self.roughing, Valve::Backing => self.backing, Valve::Gate => self.gate, Valve::Vent => self.vent }
+    }
+    pub fn is_unknown(&self, v: Valve) -> bool { self.unknown.get(v) }
+    /// Record a confirmed command: the position is known again.
+    pub fn set_valve(&mut self, v: Valve, open: bool) {
+        match v { Valve::Roughing => self.roughing = open, Valve::Backing => self.backing = open, Valve::Gate => self.gate = open, Valve::Vent => self.vent = open }
+        self.unknown.set(v, false);
+    }
+}
+
 #[async_trait::async_trait]
 pub trait Hardware: Send + Sync {
-    async fn read_pressures(&self) -> Result<PressureReading>;
-    async fn read_turbo(&self)     -> Result<TurboReading>;
+    /// Chamber pressure in mbar; None when the gauge is over/under range or off.
+    async fn read_chamber(&self) -> Result<Option<f64>>;
+    async fn read_turbo(&self)   -> Result<TurboReading>;
+    fn outputs(&self) -> Outputs;
 
-    async fn set_valve(&self,         valve: Valve, open: bool) -> Result<()>;
-    async fn set_turbo_power(&self,   on: bool)                 -> Result<()>;
-    async fn set_backing_pump(&self,  on: bool)                 -> Result<()>;
-
-    /// True only when running against simulation. Let the UI label itself.
-    #[allow(dead_code)]
-    fn is_demo(&self) -> bool;
+    async fn set_valve(&self,  valve: Valve, open: bool) -> Result<()>;
+    async fn set_turbo(&self,  on: bool)                 -> Result<()>;
+    async fn set_scroll(&self, on: bool)                 -> Result<()>;
 }

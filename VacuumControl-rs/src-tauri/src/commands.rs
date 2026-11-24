@@ -1,9 +1,12 @@
-//! Tauri-exposed commands. Frontend calls these via `invoke('name', args)`.
+//! Tauri commands the frontend calls via `invoke('name', args)`.
+//! Every pump / valve change goes through `interlock::set_*`.
 
 use crate::csv_log::CsvLogger;
 use crate::hardware::{demo::DemoHardware, real::RealHardware, Hardware, Valve};
+use crate::interlock;
+use crate::semiserver::{Link, LogFn};
 use crate::sequencer::Sequencer;
-use crate::settings::Settings;
+use crate::settings::{ScrollControl, Settings};
 use crate::state::SystemState;
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, State};
@@ -11,11 +14,41 @@ use tauri::{AppHandle, Emitter, State};
 pub struct AppState {
     pub settings: Mutex<Settings>,
     pub system:   Mutex<SystemState>,
-    /// Boxed because Hardware is dyn — the concrete type swaps when the
-    /// user toggles demo mode or changes the pump profile.
+    /// Swapped when demo mode or the ports change.
     pub hw:       Mutex<Arc<dyn Hardware>>,
     pub seq:      Arc<Sequencer>,
     pub csv:      Arc<CsvLogger>,
+    /// SemiServer link for stage-controller valves (real hardware only).
+    pub link:     Link,
+    pub log:      LogFn,
+}
+
+impl AppState {
+    fn snapshot(&self) -> (Arc<dyn Hardware>, Settings) {
+        (self.hw.lock().unwrap().clone(), self.settings.lock().unwrap().clone())
+    }
+
+    /// Manual controls are locked out while a sequence is driving the rig.
+    fn manual(&self) -> Result<(Arc<dyn Hardware>, Settings), String> {
+        if self.seq.is_running() {
+            return Err("A sequence is running — press Emergency Stop to take manual control.".into());
+        }
+        Ok(self.snapshot())
+    }
+}
+
+/// Opens the hardware for these settings: the simulator in demo mode,
+/// otherwise the Agilent controllers on their serial ports (and, for stage
+/// valves, the SemiServer link).
+pub fn open_hardware(set: &Settings, link: &Link, log: &LogFn) -> Result<Arc<dyn Hardware>, String> {
+    if set.demo_mode {
+        link.stop();
+        Ok(Arc::new(DemoHardware::new(set)))
+    } else {
+        RealHardware::open(set, link.clone(), log.clone())
+            .map(|h| Arc::new(h) as Arc<dyn Hardware>)
+            .map_err(|e| e.to_string())
+    }
 }
 
 #[tauri::command]
@@ -24,44 +57,60 @@ pub fn get_settings(state: State<'_, AppState>) -> Settings {
 }
 
 #[tauri::command]
-pub fn save_settings(settings: Settings, state: State<'_, AppState>) -> Result<(), String> {
-    settings.save();
-    *state.settings.lock().unwrap() = settings.clone();
-    // Swap the hardware impl whenever something that affects the connection
-    // changed (demo flag, ports, profile). Easiest: always rebuild on save.
-    let new_hw: Arc<dyn Hardware> = if settings.demo_mode {
-        Arc::new(DemoHardware::new())
-    } else {
-        match RealHardware::open(&settings) {
-            Ok(h) => Arc::new(h),
-            Err(e) => {
-                // Fall back to demo so the app stays usable, but surface the
-                // error and force demo_mode true in saved settings so the
-                // UI label is honest about what's actually running.
-                let mut s = state.settings.lock().unwrap();
-                s.demo_mode = true;
-                s.save();
-                state.system.lock().unwrap().last_error =
-                    Some(format!("Could not open real hardware: {e}. Reverted to demo mode."));
-                Arc::new(DemoHardware::new())
+pub async fn save_settings(mut settings: Settings, state: State<'_, AppState>) -> Result<(), String> {
+    if state.seq.is_running() {
+        return Err("Stop the running sequence before changing settings.".into());
+    }
+    settings.validate()?;
+    let (old_hw, old_set) = state.snapshot();
+    // Re-opening the ports must never leave a running turbo without control.
+    if !old_set.demo_mode {
+        if let Ok(t) = old_hw.read_turbo().await {
+            if t.powered || t.speed_pct >= old_set.turbo_stopped_pct {
+                return Err(format!(
+                    "Stop the turbo and let it spin down below {:.0}% before changing settings, \
+                     so the app cannot lose control of it.", old_set.turbo_stopped_pct));
+            }
+        }
+    }
+    drop(old_hw);
+    let mut result = Ok(());
+    // Let go of the old serial ports (the poll loop may hold them for one more
+    // read) before opening them again.
+    *state.hw.lock().unwrap() = Arc::new(DemoHardware::new(&settings));
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let hw = match open_hardware(&settings, &state.link, &state.log) {
+        Ok(h) => h,
+        Err(e) => {
+            // Put the previous hardware back rather than fall to the simulator.
+            let previous = (!old_set.demo_mode).then(|| open_hardware(&old_set, &state.link, &state.log));
+            match previous {
+                Some(Ok(h)) => {
+                    result = Err(format!("Could not open the hardware: {e}. The previous settings are still in use."));
+                    settings = old_set;
+                    h
+                }
+                _ => {
+                    settings.demo_mode = true;
+                    state.link.stop();
+                    result = Err(format!("Could not open the hardware: {e}. Running in demo mode (simulated)."));
+                    Arc::new(DemoHardware::new(&settings))
+                }
             }
         }
     };
-    *state.hw.lock().unwrap() = new_hw;
-    // Re-open the CSV session if the dir changed (new dir, or freshly enabled).
+    settings.save();
+    *state.settings.lock().unwrap() = settings.clone();
+    *state.hw.lock().unwrap() = hw;
     if let Err(e) = state.csv.open_session(&settings.csv_log_dir) {
-        state.system.lock().unwrap().last_error = Some(format!("CSV log open failed: {e}"));
+        result = result.and(Err(format!("CSV log could not be opened: {e}")));
     }
-    Ok(())
+    result
 }
 
 #[tauri::command]
 pub fn list_serial_ports() -> Vec<String> {
-    serialport::available_ports()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|p| p.port_name)
-        .collect()
+    serialport::available_ports().unwrap_or_default().into_iter().map(|p| p.port_name).collect()
 }
 
 #[tauri::command]
@@ -70,70 +119,78 @@ pub fn get_system(state: State<'_, AppState>) -> SystemState {
 }
 
 #[tauri::command]
-pub async fn set_valve(
-    name: String,
-    open: bool,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
+pub async fn set_valve(name: String, open: bool, state: State<'_, AppState>) -> Result<(), String> {
     let valve = match name.as_str() {
-        "Roughing" | "V1" => Valve::Roughing,
-        "Foreline" | "V2" => Valve::Foreline,
-        "Vent"     | "V3" => Valve::Vent,
-        "Gate"            => Valve::Gate,
+        "roughing" => Valve::Roughing,
+        "backing"  => Valve::Backing,
+        "gate"     => Valve::Gate,
+        "vent"     => Valve::Vent,
         other => return Err(format!("Unknown valve: {other}")),
     };
-    let hw = state.hw.lock().unwrap().clone();
-    hw.set_valve(valve, open).await.map_err(|e| e.to_string())
+    let (hw, set) = state.manual()?;
+    interlock::set_valve(&*hw, &set, valve, open).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub async fn set_turbo_power(on: bool, state: State<'_, AppState>) -> Result<(), String> {
-    let hw = state.hw.lock().unwrap().clone();
-    hw.set_turbo_power(on).await.map_err(|e| e.to_string())
+pub async fn set_turbo(on: bool, state: State<'_, AppState>) -> Result<(), String> {
+    let (hw, set) = state.manual()?;
+    interlock::set_turbo(&*hw, &set, on).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub async fn set_backing_pump(on: bool, state: State<'_, AppState>) -> Result<(), String> {
-    let hw = state.hw.lock().unwrap().clone();
-    hw.set_backing_pump(on).await.map_err(|e| e.to_string())
+pub async fn set_scroll(on: bool, state: State<'_, AppState>) -> Result<(), String> {
+    // A hand-switched scroll pump is confirmed by the operator, also while a
+    // sequence is waiting for exactly that.
+    let (hw, set) = match state.manual() {
+        Ok(v) => v,
+        Err(e) => {
+            let (hw, set) = state.snapshot();
+            if set.scroll_control != ScrollControl::Manual { return Err(e); }
+            (hw, set)
+        }
+    };
+    interlock::set_scroll(&*hw, &set, on).await.map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-pub async fn start_pump_down(state: State<'_, AppState>, app: AppHandle) -> Result<(), String> {
+#[derive(Clone, Copy)]
+enum Run { PumpDown, Vent }
+
+fn start(run: Run, state: State<'_, AppState>, app: AppHandle) -> Result<(), String> {
+    if !state.seq.try_begin() {
+        return Err("A sequence is already running.".into());
+    }
     let seq = state.seq.clone();
-    let hw  = state.hw.lock().unwrap().clone();
-    let set = state.settings.lock().unwrap().clone();
+    let (hw, set) = state.snapshot();
     tauri::async_runtime::spawn(async move {
-        if let Err(e) = seq.clone().pump_down(hw.clone(), set).await {
-            // Failure → drive to safe state and surface the error.
-            let _ = app.emit("seq-error", e.to_string());
-            let _ = seq.abort_to_safe(hw).await;
+        let res = match run {
+            Run::PumpDown => seq.clone().pump_down(hw.clone(), set.clone()).await,
+            Run::Vent     => seq.clone().vent(hw.clone(), set.clone()).await,
+        };
+        if let Err(e) = res {
+            let msg = e.to_string();
+            // A stop requested by the user has already been handled and published.
+            if msg != "Sequence stopped" {
+                let _ = app.emit("seq-error", &msg);
+                seq.emergency_stop(&*hw, &set, &msg).await;
+            }
         }
     });
     Ok(())
 }
 
 #[tauri::command]
-pub async fn start_vent(state: State<'_, AppState>, app: AppHandle) -> Result<(), String> {
-    let seq = state.seq.clone();
-    let hw  = state.hw.lock().unwrap().clone();
-    let set = state.settings.lock().unwrap().clone();
-    tauri::async_runtime::spawn(async move {
-        if let Err(e) = seq.clone().vent(hw.clone(), set).await {
-            let _ = app.emit("seq-error", e.to_string());
-            let _ = seq.abort_to_safe(hw).await;
-        }
-    });
-    Ok(())
+pub fn start_pump_down(state: State<'_, AppState>, app: AppHandle) -> Result<(), String> {
+    start(Run::PumpDown, state, app)
 }
 
 #[tauri::command]
-pub async fn abort_sequence(state: State<'_, AppState>) -> Result<(), String> {
-    state.seq.abort();
-    let hw  = state.hw.lock().unwrap().clone();
-    let seq = state.seq.clone();
-    tauri::async_runtime::spawn(async move {
-        let _ = seq.abort_to_safe(hw).await;
-    });
+pub fn start_vent(state: State<'_, AppState>, app: AppHandle) -> Result<(), String> {
+    start(Run::Vent, state, app)
+}
+
+#[tauri::command]
+pub async fn emergency_stop(state: State<'_, AppState>) -> Result<(), String> {
+    let (hw, set) = state.snapshot();
+    state.seq.emergency_stop(&*hw, &set, "Emergency stop pressed").await;
     Ok(())
 }

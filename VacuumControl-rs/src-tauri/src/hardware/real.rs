@@ -1,304 +1,564 @@
-//! Real-hardware impl. Talks to:
-//!   - Pfeiffer TPG 366 MaxiGauge (RS232, ASCII mnemonic protocol).
-//!     Mnemonic + <CR><LF>; the gauge replies with ACK (0x06) then on next
-//!     query returns the data, also <CR><LF>-terminated.
-//!   - Pfeiffer TC 1200 turbo controller (RS232, ASCII "telegram" protocol).
-//!     Telegram: aaa AA ppp ll DDDD CC <CR>, where AA = 00 query / 10 control.
-//!     Checksum = sum of all preceding ASCII bytes mod 256, two hex digits.
+//! Real-hardware impl for Agilent rigs. NOT YET TESTED ON HARDWARE.
 //!
-//! Errors during a single read/write don't tear down the connection — the
-//! sequencer's wait_until polls anyway, and the UI will keep the last good
-//! reading until a fresh one lands.
+//!   * Turbo: Agilent TV 1001 Navigator / TwisTorr controller, Agilent serial
+//!     protocol (window table: TV 1001 Navigator manual 87-900-945-01,
+//!     "RS 232/RS 485 Communication Description").
+//!   * Scroll pump: switched by hand (TriScroll 600), or over the same
+//!     protocol on its own port (IDP, TriScroll inverter).
+//!   * Gauge: FRG-700 on an AGC-100 (ASCII mnemonics) or an XGS-600.
+//!   * Valves: stage-controller outputs switched through SemiServer (PI
+//!     command 59), or the turbo controller's vent-valve output (window 122).
+//!     Valve positions are not read back: the app shows what it last sent.
+//!
+//! Agilent serial protocol frame:
+//!   STX(0x02) ADDR WIN(3 ASCII digits) COM DATA ETX(0x03) CRC(2 ASCII hex)
+//!   ADDR = 0x80 + address (0x80 on RS-232); COM '0' = read, '1' = write.
+//!   CRC = XOR of every byte after STX up to and including ETX.
+//!   Data: logic 1 char ('0'/'1'), numeric 6 chars zero-padded.
+//!   A write is answered with ACK (0x06), or NACK 0x15 / unknown window 0x32 /
+//!   data type error 0x33 / out of range 0x34 / window disabled 0x35.
+//!   Example from the manual: START = 02 80 30 30 30 31 31 03 42 33.
+//!
+//! Turbo windows used:
+//!   000 start/stop (L)          008 remote (1) / serial (0) operation (L)
+//!   100 soft start, 1 = yes (L; writable only while the pump is stopped)
+//!   120 rotational frequency setting, Hz (N)
+//!   122 vent valve, 1 = closed (L)   125 vent valve by command (1) / automatic (0)
+//!   200 pump current, mA (N)    203 driving frequency, Hz (N)
+//!   204 pump temperature, °C (N)
+//!   205 pump status (N): 0 stop, 1 waiting interlock, 2 starting,
+//!       3 auto-tuning, 4 braking, 5 normal, 6 fail
+//!   301 cycle number (runs since the last reset)
+//! In remote mode (the controller's default) window 000 is read-only and the
+//! I/O connector starts the pump: with the cover plug Agilent ships, as soon
+//! as it has power. So as soon as the app sees the turbo stopped it switches
+//! the controller to serial mode (008 = 0), and the I/O start input no longer
+//! starts it. A start refused with "window disabled" also switches it.
+//!
+//! The first run of a pump is always a soft start (Settings
+//! `turbo_first_soft_start_done`, plus a cycle number of 0 on the controller).
 
-use super::{Hardware, PressureReading, TurboReading, Valve};
-use crate::settings::Settings;
-use crate::state::{PumpProfile, TurboState};
-use anyhow::{anyhow, Result};
+use super::{Hardware, Outputs, TurboReading, Valve};
+use crate::semiserver::{Link, LogFn};
+use crate::settings::{GaugeType, PressureUnit, ScrollControl, Settings, ValveDrive};
+use crate::state::TurboState;
+use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
 use serialport::SerialPort;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// Both serial ports + the profile that decides where each valve maps.
+type Port = Arc<Mutex<Box<dyn SerialPort>>>;
+
+/// PI command 59: send the data, as is, to the stage controller.
+const PI_CONTROLLER_COMMAND: u32 = 59;
+const VALVE_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn open_port(name: &str, baud: u32, what: &str) -> Result<Port> {
+    let p = serialport::new(name, baud)
+        .timeout(Duration::from_millis(300))
+        .open()
+        .map_err(|e| anyhow!("{what} on {name}: {e}"))?;
+    Ok(Arc::new(Mutex::new(p)))
+}
+
+/// Runs blocking serial I/O off the async runtime.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| anyhow!("serial task failed: {e}"))?
+}
+
+// ── Agilent serial protocol ─────────────────────────────────────────────────
+
+const STX: u8 = 0x02;
+const ETX: u8 = 0x03;
+const ACK: u8 = 0x06;
+const WIN_DISABLED: u8 = 0x35;
+
+fn agilent_frame(addr: u8, window: u16, write: bool, data: &str) -> Vec<u8> {
+    let mut body = vec![0x80 + addr];
+    body.extend(format!("{window:03}").bytes());
+    body.push(if write { b'1' } else { b'0' });
+    body.extend(data.bytes());
+    body.push(ETX);
+    let crc = body.iter().fold(0u8, |a, b| a ^ b);
+    let mut f = vec![STX];
+    f.extend(body);
+    f.extend(format!("{crc:02X}").bytes());
+    f
+}
+
+/// Sends a frame and returns the reply's payload: the bytes between ADDR and ETX.
+fn agilent_transact(port: &Port, frame: &[u8]) -> Result<Vec<u8>> {
+    let mut p = port.lock().unwrap();
+    let _ = p.clear(serialport::ClearBuffer::Input);
+    p.write_all(frame)?;
+    p.flush()?;
+    let mut buf = Vec::with_capacity(32);
+    let mut byte = [0u8; 1];
+    let start = Instant::now();
+    // Read through ETX plus the two CRC characters.
+    let mut after_etx = None;
+    while start.elapsed() < Duration::from_millis(800) {
+        if p.read_exact(&mut byte).is_err() { continue; }
+        buf.push(byte[0]);
+        if after_etx.is_none() && byte[0] == ETX { after_etx = Some(buf.len()); }
+        if after_etx.is_some_and(|i| buf.len() >= i + 2) { break; }
+    }
+    let etx = after_etx.ok_or_else(|| anyhow!("no reply"))?;
+    let stx = buf.iter().position(|&b| b == STX).ok_or_else(|| anyhow!("reply without STX"))?;
+    if etx < stx + 3 { bail!("reply too short"); }
+    if buf.len() < etx + 2 { bail!("reply cut short"); }
+    let crc_calc = buf[stx + 1..etx].iter().fold(0u8, |a, b| a ^ b);
+    let crc_txt = String::from_utf8_lossy(&buf[etx..etx + 2]).to_string();
+    if u8::from_str_radix(&crc_txt, 16).ok() != Some(crc_calc) {
+        bail!("reply checksum mismatch");
+    }
+    Ok(buf[stx + 2..etx - 1].to_vec())
+}
+
+/// Writes a window; Err carries the controller's refusal code when there is one.
+fn agilent_write_raw(port: &Port, addr: u8, window: u16, data: &str) -> Result<(), (Option<u8>, String)> {
+    let reply = agilent_transact(port, &agilent_frame(addr, window, true, data))
+        .map_err(|e| (None, format!("window {window}: {e}")))?;
+    match reply.first().copied() {
+        Some(ACK)  => Ok(()),
+        Some(0x15) => Err((Some(0x15), format!("window {window}: refused (NACK)"))),
+        Some(0x32) => Err((Some(0x32), format!("window {window}: unknown window"))),
+        Some(0x33) => Err((Some(0x33), format!("window {window}: data type error"))),
+        Some(0x34) => Err((Some(0x34), format!("window {window}: value out of range"))),
+        Some(WIN_DISABLED) => Err((Some(WIN_DISABLED), format!("window {window}: disabled (read-only, or not allowed in this state)"))),
+        other => Err((None, format!("window {window}: unexpected reply {other:?}"))),
+    }
+}
+
+fn agilent_write(port: &Port, addr: u8, window: u16, data: &str) -> Result<()> {
+    agilent_write_raw(port, addr, window, data).map_err(|(_, e)| anyhow!(e))
+}
+
+/// Reads a numeric window. The reply payload is WIN(3) COM(1) DATA.
+fn agilent_read_num(port: &Port, addr: u8, window: u16) -> Result<f64> {
+    let reply = agilent_transact(port, &agilent_frame(addr, window, false, ""))?;
+    if reply.len() < 5 { bail!("window {window}: short reply"); }
+    let txt = String::from_utf8_lossy(&reply[4..]).trim().to_string();
+    txt.parse().map_err(|_| anyhow!("window {window}: unreadable value '{txt}'"))
+}
+
+/// Start / stop a pump on window 000. A controller in remote mode refuses
+/// with "window disabled"; switch it to serial operation (008 = 0) and retry.
+/// Returns whether the mode was switched.
+fn agilent_start_stop(port: &Port, addr: u8, on: bool) -> Result<bool> {
+    let data = if on { "1" } else { "0" };
+    match agilent_write_raw(port, addr, 0, data) {
+        Ok(()) => Ok(false),
+        Err((Some(WIN_DISABLED), _)) => {
+            agilent_write(port, addr, 8, "0")
+                .map_err(|e| anyhow!("could not switch the controller to serial operation: {e}"))?;
+            agilent_write(port, addr, 0, data)
+                .map_err(|e| anyhow!("{e} (controller now in serial mode)"))?;
+            Ok(true)
+        }
+        Err((_, e)) => Err(anyhow!(e)),
+    }
+}
+
+/// Sets Soft Start (window 100) before a start. "Window disabled" means the
+/// controller is in remote mode or the pump is still turning: switch to
+/// serial operation and try once more. Returns whether the mode was switched.
+fn agilent_soft_start(port: &Port, addr: u8, on: bool) -> Result<bool> {
+    let data = if on { "1" } else { "0" };
+    match agilent_write_raw(port, addr, 100, data) {
+        Ok(()) => Ok(false),
+        Err((Some(WIN_DISABLED), _)) => {
+            agilent_write(port, addr, 8, "0")
+                .map_err(|e| anyhow!("could not switch the controller to serial operation: {e}"))?;
+            agilent_write_raw(port, addr, 100, data).map_err(|(code, e)| match code {
+                Some(WIN_DISABLED) => anyhow!("soft start can only be changed while the turbo is stopped"),
+                _ => anyhow!(e),
+            })?;
+            Ok(true)
+        }
+        Err((_, e)) => Err(anyhow!(e)),
+    }
+}
+
+// ── AGC-100 ─────────────────────────────────────────────────────────────────
+// Mnemonic protocol: "PR1\r\n" -> ACK CR LF; then ENQ -> "s,±x.xxxxE±xx\r\n".
+// Status 0 = OK; 1 under range, 2 over range, 3 sensor error, 4 sensor off,
+// 5 no sensor, 6 identification error, 7 FRG error. "UNI" reads the unit:
+// 0 mbar, 1 Torr, 2 Pa, 3 micron, 4 hPa (factory default), 5 volt.
+// (Agilent manual tqna96e1, ch. 5.) The unit has no RS-232 port: it is a
+// virtual COM port over USB-B (FTDI, 115200 baud by default) or over
+// Ethernet (Agilent's Ethernet Configuration Tool maps it to a COM port).
+// After power-up it streams a reading every second until it receives a
+// character, so stray lines can precede the first acknowledgement.
+
+fn read_line(p: &mut Box<dyn SerialPort>, limit: Duration) -> Result<String> {
+    let mut buf = Vec::with_capacity(32);
+    let mut byte = [0u8; 1];
+    let start = Instant::now();
+    while start.elapsed() < limit {
+        if p.read_exact(&mut byte).is_err() { continue; }
+        match byte[0] {
+            b'\n' => return Ok(String::from_utf8_lossy(&buf).trim().to_string()),
+            b'\r' => {}
+            b => buf.push(b),
+        }
+    }
+    bail!("no reply")
+}
+
+fn agc_query(port: &Port, mnemonic: &str) -> Result<String> {
+    let mut p = port.lock().unwrap();
+    let _ = p.clear(serialport::ClearBuffer::Input);
+    p.write_all(&[ETX])?; // clears the gauge controller's input buffer
+    p.write_all(format!("{mnemonic}\r\n").as_bytes())?;
+    p.flush()?;
+    // Skip any streamed measurement lines still arriving.
+    let start = Instant::now();
+    loop {
+        let left = Duration::from_millis(800).saturating_sub(start.elapsed());
+        let line = read_line(&mut p, left)
+            .map_err(|_| anyhow!("AGC-100: no acknowledgement to {mnemonic}"))?;
+        match line.as_bytes().first() {
+            Some(&ACK) => break,
+            Some(0x15) => bail!("AGC-100 refused {mnemonic} (NAK)"),
+            _ => continue,
+        }
+    }
+    p.write_all(&[0x05])?; // ENQ
+    p.flush()?;
+    read_line(&mut p, Duration::from_millis(800))
+}
+
+/// mbar per unit of the AGC-100's current unit.
+fn agc_unit_factor(port: &Port) -> Result<f64> {
+    Ok(match agc_query(port, "UNI")?.trim() {
+        "0" | "4" => 1.0, // mbar, hPa
+        "1" => 1.333_224,
+        "2" => 0.01,
+        "3" => 1.333_224e-3,
+        "5" => bail!("AGC-100 is set to show volts; set its unit to mbar, hPa or Torr"),
+        other => bail!("AGC-100 reported an unknown unit '{other}'"),
+    })
+}
+
+fn agc_read(port: &Port) -> Result<Option<f64>> {
+    let line = agc_query(port, "PR1")?;
+    let (status, value) = line.split_once(',').ok_or_else(|| anyhow!("AGC-100 reply '{line}'"))?;
+    if status.trim() != "0" { return Ok(None); }
+    value.trim().parse::<f64>().map(Some).map_err(|_| anyhow!("AGC-100 pressure '{value}'"))
+}
+
+// ── XGS-600 ─────────────────────────────────────────────────────────────────
+// "#000F\r" (address 00, command 0F) reads every gauge; the reply is
+// ">p1,p2,...\r" in the controller's unit. Non-numbers (e.g. NOCBL for
+// no cable, OPLDN for an ion gauge that is off) mean no reading.
+
+fn xgs_read_all(port: &Port) -> Result<Vec<Option<f64>>> {
+    let mut p = port.lock().unwrap();
+    let _ = p.clear(serialport::ClearBuffer::Input);
+    p.write_all(b"#000F\r")?;
+    p.flush()?;
+    let mut buf = Vec::with_capacity(128);
+    let mut byte = [0u8; 1];
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(800) {
+        if p.read_exact(&mut byte).is_err() { continue; }
+        if byte[0] == b'\r' { break; }
+        buf.push(byte[0]);
+    }
+    let line = String::from_utf8_lossy(&buf).trim().to_string();
+    let body = line.strip_prefix('>').ok_or_else(|| anyhow!("XGS-600 reply '{line}'"))?;
+    Ok(body.split(',').map(|v| v.trim().parse::<f64>().ok()).collect())
+}
+
+// ── Hardware ────────────────────────────────────────────────────────────────
+
 pub struct RealHardware {
-    tpg:     Arc<Mutex<Box<dyn SerialPort>>>,
-    tc:      Arc<Mutex<Box<dyn SerialPort>>>,
-    tc_addr: u8,
-    profile: PumpProfile,
+    set:         Settings,
+    turbo:       Port,
+    nominal_hz:  Mutex<Option<f64>>,
+    scroll:      Option<Port>,
+    gauge:       Port,
+    /// AGC-100: mbar per unit of its display unit, read once.
+    agc_factor:  Mutex<Option<f64>>,
+    link:        Link,
+    log:         LogFn,
+    out:         Mutex<Outputs>,
+    /// Computer (serial) control of the turbo has been checked / taken.
+    serial_checked: AtomicBool,
+    /// "Running under its own control" has been logged.
+    remote_warned:  AtomicBool,
+    /// The pump's first-run soft start has reached full speed.
+    first_done:     AtomicBool,
+    /// The app started the turbo in soft start; not at full speed yet.
+    soft_pending:   AtomicBool,
 }
 
 impl RealHardware {
-    pub fn open(set: &Settings) -> Result<Self> {
-        let tpg = serialport::new(&set.tpg_port, set.tpg_baud)
-            .timeout(Duration::from_millis(500))
-            .open()
-            .map_err(|e| anyhow!("TPG open ({}): {}", set.tpg_port, e))?;
-        let tc = serialport::new(&set.tc_port, set.tc_baud)
-            .timeout(Duration::from_millis(500))
-            .open()
-            .map_err(|e| anyhow!("TC open ({}): {}", set.tc_port, e))?;
+    /// Opens the serial ports. `link` is the SemiServer link, started here
+    /// when a valve is on the stage controller.
+    pub fn open(set: &Settings, link: Link, log: LogFn) -> Result<Self> {
+        set.validate().map_err(|e| anyhow!(e))?;
+        let turbo = open_port(&set.turbo_port, set.turbo_baud, "Turbo controller")?;
+        let gauge_name = match set.gauge_type { GaugeType::Agc100 => "AGC-100", GaugeType::Xgs600 => "XGS-600" };
+        let gauge = open_port(&set.gauge_port, set.gauge_baud, &format!("{gauge_name} gauge controller"))?;
+        let scroll = match set.scroll_control {
+            ScrollControl::Manual => None,
+            ScrollControl::Serial => Some(open_port(&set.scroll_port, set.scroll_baud, "Scroll pump")?),
+        };
+        if set.uses_stage_valves() { link.start(set.semiserver_port); } else { link.stop(); }
+        // No position feedback: every fitted valve is unknown until commanded.
+        let mut out = Outputs::default();
+        for v in Valve::ALL { out.unknown.set(v, set.fitted(v)); }
         Ok(Self {
-            tpg:     Arc::new(Mutex::new(tpg)),
-            tc:      Arc::new(Mutex::new(tc)),
-            tc_addr: set.tc_address,
-            profile: set.pump_profile,
+            set: set.clone(),
+            turbo,
+            nominal_hz: Mutex::new((set.turbo_nominal_hz > 0).then_some(set.turbo_nominal_hz as f64)),
+            scroll,
+            gauge,
+            agc_factor: Mutex::new(None),
+            link,
+            log,
+            out: Mutex::new(out),
+            serial_checked: AtomicBool::new(false),
+            remote_warned:  AtomicBool::new(false),
+            first_done:     AtomicBool::new(set.turbo_first_soft_start_done),
+            soft_pending:   AtomicBool::new(false),
         })
     }
-}
 
-// ── TPG 366 helpers ─────────────────────────────────────────────────────────
-//
-// Two-step transaction per query:
-//   tx: "PRn\r\n"  rx: 0x06 (ACK) — gauge confirms it understood
-//   tx: 0x05 (ENQ) rx: "<status>,<pressure>\r\n"
-//
-// Status codes (per Pfeiffer manual): 0=OK, 1=underrange, 2=overrange,
-// 3=sensor error, 4=sensor off, 5=no sensor, 6=ID error. Anything ≠ 0 is
-// reported as None to the caller so the UI shows a dash.
-
-fn tpg_query(port: &Arc<Mutex<Box<dyn SerialPort>>>, mnemonic: &str) -> Result<String> {
-    let mut p = port.lock().unwrap();
-    let cmd = format!("{}\r\n", mnemonic);
-    p.write_all(cmd.as_bytes())?;
-    p.flush()?;
-    // ACK byte
-    let mut ack = [0u8; 1];
-    let _ = p.read_exact(&mut ack); // tolerate spurious bytes
-    // ENQ
-    p.write_all(&[0x05])?;
-    p.flush()?;
-    // Read until \r\n
-    let mut buf = Vec::with_capacity(64);
-    let mut byte = [0u8; 1];
-    let start = std::time::Instant::now();
-    while start.elapsed() < Duration::from_millis(700) {
-        if p.read_exact(&mut byte).is_err() { break; }
-        if byte[0] == b'\r' { continue; }
-        if byte[0] == b'\n' { break; }
-        buf.push(byte[0]);
-        if buf.len() > 256 { break; }
+    /// Take the turbo over from its I/O connector: switch the controller to
+    /// serial operation while it is stopped, so a start input (the shipped
+    /// cover plug wires it on) cannot start the pump. Leaves a running pump
+    /// alone; the app takes it over at the next start or stop.
+    async fn take_serial_control(&self, status: i64) {
+        if status != 0 && status != 1 {
+            if !self.remote_warned.swap(true, Relaxed) {
+                (self.log)("Turbo is running and was not started by this app; it is taken over at the next Start or Stop".into(), true);
+            }
+            return;
+        }
+        self.serial_checked.store(true, Relaxed);
+        let (port, addr) = (self.turbo.clone(), self.set.turbo_address);
+        let r = blocking(move || {
+            if agilent_read_num(&port, addr, 8).unwrap_or(1.0) == 0.0 { return Ok(false); }
+            agilent_write(&port, addr, 8, "0")?;      // serial operation
+            agilent_write(&port, addr, 0, "0")?;      // and stopped
+            Ok(true)
+        }).await;
+        match r {
+            Ok(true) => (self.log)("Turbo controller switched to computer control (serial mode): its I/O connector no longer starts the pump".into(), false),
+            Ok(false) => {}
+            Err(e) => (self.log)(format!("Turbo: could not switch the controller to computer control ({e}); its I/O connector may still start the pump"), true),
+        }
     }
-    Ok(String::from_utf8_lossy(&buf).trim().to_string())
-}
 
-fn tpg_read_channel(port: &Arc<Mutex<Box<dyn SerialPort>>>, channel: u8) -> Result<Option<f64>> {
-    let line = tpg_query(port, &format!("PR{}", channel))?;
-    let parts: Vec<&str> = line.splitn(2, ',').collect();
-    if parts.len() != 2 { return Err(anyhow!("TPG malformed reply: '{}'", line)); }
-    let status: u8 = parts[0].trim().parse().map_err(|_| anyhow!("TPG bad status '{}'", parts[0]))?;
-    if status != 0 { return Ok(None); }
-    let p: f64 = parts[1].trim().parse().map_err(|_| anyhow!("TPG bad pressure '{}'", parts[1]))?;
-    Ok(Some(p))
-}
-
-/// SR4 sets relay-output thresholds; SEN switches sensors on/off.
-/// For simple "set relay N on/off" we use the SPS mnemonic. Number is
-/// 1..=6; state is 0=off, 1=on.
-fn tpg_set_relay(port: &Arc<Mutex<Box<dyn SerialPort>>>, relay: u8, on: bool) -> Result<()> {
-    let _ = tpg_query(port, &format!("SPS,{},{}", relay, if on { 1 } else { 0 }))?;
-    Ok(())
-}
-
-// ── TC 1200 helpers ─────────────────────────────────────────────────────────
-//
-// Telegram = 16 + ll bytes, all ASCII:
-//   aaa  3-digit address, e.g. "001"
-//   AA   action: "00" query, "10" control
-//   ppp  3-digit parameter number
-//   ll   2-digit data length
-//   DDDD data, length ll
-//   CC   2-digit checksum (sum of preceding bytes mod 256, two hex)
-//   CR
-//
-// Boolean parameters (P010 turbo on/off, P012 vent open) take "111111" for
-// true / "000000" for false in a 6-byte data field.
-//
-// Numeric parameters (P309 speed Hz, P310 current 0.01 A, P315 nominal Hz)
-// come back as zero-padded decimals in a 6-byte field.
-
-fn tc_telegram(addr: u8, action: u8, param: u16, data: &str) -> String {
-    let body = format!("{:03}{:02}{:03}{:02}{}", addr, action, param, data.len(), data);
-    let cs: u32 = body.bytes().map(|b| b as u32).sum::<u32>() % 256;
-    format!("{}{:03}\r", body, cs)
-}
-
-fn tc_query(port: &Arc<Mutex<Box<dyn SerialPort>>>, addr: u8, param: u16) -> Result<String> {
-    let mut p = port.lock().unwrap();
-    let tx = tc_telegram(addr, 0, param, "=?");
-    p.write_all(tx.as_bytes())?;
-    p.flush()?;
-    let mut buf = Vec::with_capacity(64);
-    let mut byte = [0u8; 1];
-    let start = std::time::Instant::now();
-    while start.elapsed() < Duration::from_millis(700) {
-        if p.read_exact(&mut byte).is_err() { break; }
-        if byte[0] == b'\r' { break; }
-        buf.push(byte[0]);
-        if buf.len() > 256 { break; }
+    /// Whether the next start must be a soft start, and why.
+    async fn soft_start_reason(&self) -> Option<&'static str> {
+        if self.set.turbo_soft_start { return Some("soft start is on in Settings"); }
+        if !self.first_done.load(Relaxed) { return Some("this is the pump's first run"); }
+        if self.turbo_num(301).await.ok() == Some(0.0) { return Some("the controller has no runs recorded"); }
+        None
     }
-    let line = String::from_utf8_lossy(&buf).to_string();
-    // Reply layout: aaa10pppllDDDDCC. Strip everything except DDDD.
-    if line.len() < 13 { return Err(anyhow!("TC short reply: '{}'", line)); }
-    let ll: usize = line[8..10].parse().unwrap_or(0);
-    if line.len() < 10 + ll { return Err(anyhow!("TC truncated reply: '{}'", line)); }
-    Ok(line[10..10 + ll].to_string())
-}
 
-fn tc_write(port: &Arc<Mutex<Box<dyn SerialPort>>>, addr: u8, param: u16, data: &str) -> Result<()> {
-    let mut p = port.lock().unwrap();
-    let tx = tc_telegram(addr, 10, param, data);
-    p.write_all(tx.as_bytes())?;
-    p.flush()?;
-    // Read and discard the ack reply (same telegram echoed back).
-    let mut sink = [0u8; 64];
-    let _ = p.read(&mut sink);
-    Ok(())
-}
+    fn turbo_num(&self, window: u16) -> impl std::future::Future<Output = Result<f64>> {
+        let (port, addr) = (self.turbo.clone(), self.set.turbo_address);
+        blocking(move || agilent_read_num(&port, addr, window))
+    }
 
-fn tc_read_u32(port: &Arc<Mutex<Box<dyn SerialPort>>>, addr: u8, param: u16) -> Result<u32> {
-    let raw = tc_query(port, addr, param)?;
-    raw.trim().parse().map_err(|_| anyhow!("TC param {} unparseable: '{}'", param, raw))
-}
+    fn record(&self, valve: Valve, open: bool) {
+        self.out.lock().unwrap().set_valve(valve, open);
+    }
 
-// ── Hardware trait ──────────────────────────────────────────────────────────
+    /// A command failed or went unanswered: it may or may not have acted.
+    fn lose(&self, valve: Valve) {
+        self.out.lock().unwrap().unknown.set(valve, true);
+    }
+}
 
 #[async_trait]
 impl Hardware for RealHardware {
-    async fn read_pressures(&self) -> Result<PressureReading> {
-        let tpg1 = self.tpg.clone();
-        let tpg2 = self.tpg.clone();
-        // Channel 2 = Pirani, Channel 1 = Ion gauge (matches App A wiring).
-        // Ion gauge can be absent on Pirani-only profiles — tolerate failure.
-        let pirani = tokio::task::spawn_blocking(move || tpg_read_channel(&tpg2, 2))
-            .await
-            .map_err(|e| anyhow!("Pirani read panic: {}", e))?
-            .unwrap_or(None);
-        let ion = match self.profile {
-            PumpProfile::HiPace1200Duo => {
-                tokio::task::spawn_blocking(move || tpg_read_channel(&tpg1, 1))
-                    .await
-                    .map_err(|e| anyhow!("Ion gauge read panic: {}", e))?
-                    .unwrap_or(None)
+    async fn read_chamber(&self) -> Result<Option<f64>> {
+        let port = self.gauge.clone();
+        match self.set.gauge_type {
+            GaugeType::Agc100 => {
+                let known = *self.agc_factor.lock().unwrap();
+                let factor = match known {
+                    Some(f) => f,
+                    None => {
+                        let p = port.clone();
+                        let f = blocking(move || agc_unit_factor(&p)).await?;
+                        *self.agc_factor.lock().unwrap() = Some(f);
+                        f
+                    }
+                };
+                Ok(blocking(move || agc_read(&port)).await?.map(|v| v * factor))
             }
-            PumpProfile::HiPace800Scroll => None,
-        };
-        Ok(PressureReading { pirani_mbar: pirani, ion_mbar: ion })
+            GaugeType::Xgs600 => {
+                let all = blocking(move || xgs_read_all(&port)).await?;
+                let index = self.set.gauge_index.max(1) as usize - 1;
+                let unit: PressureUnit = self.set.gauge_unit;
+                Ok(all.get(index).copied().flatten().map(|v| v * unit.to_mbar()))
+            }
+        }
     }
 
     async fn read_turbo(&self) -> Result<TurboReading> {
-        let port  = self.tc.clone();
-        let addr  = self.tc_addr;
-
-        // Speed Hz (P309), nominal Hz (P315), current 0.01 A (P310), temp °C (P326), error code (P303).
-        let port1 = port.clone();
-        let port2 = port.clone();
-        let port3 = port.clone();
-        let port4 = port.clone();
-        let port5 = port.clone();
-
-        let speed_hz   = tokio::task::spawn_blocking(move || tc_read_u32(&port1, addr, 309)).await
-            .map_err(|e| anyhow!("TC speed panic: {}", e))?
-            .unwrap_or(0);
-        let nominal_hz = tokio::task::spawn_blocking(move || tc_read_u32(&port2, addr, 315)).await
-            .map_err(|e| anyhow!("TC nominal panic: {}", e))?
-            .unwrap_or(1000); // safe default — yields 0% rather than div-by-zero
-        let cur_units  = tokio::task::spawn_blocking(move || tc_read_u32(&port3, addr, 310)).await
-            .map_err(|e| anyhow!("TC current panic: {}", e))?
-            .unwrap_or(0);
-        let temp_c     = tokio::task::spawn_blocking(move || tc_read_u32(&port4, addr, 326)).await
-            .map_err(|e| anyhow!("TC temp panic: {}", e))?
-            .ok();
-        let err_code   = tokio::task::spawn_blocking(move || tc_read_u32(&port5, addr, 303)).await
-            .map_err(|e| anyhow!("TC error code panic: {}", e))?
-            .unwrap_or(0);
-
-        let pct = (speed_hz as f64) / (nominal_hz.max(1) as f64) * 100.0;
-        let powered = pct > 1.0; // controller flag would be cleaner; this is good enough
-        let state = if err_code != 0 {
-            TurboState::Faulted
-        } else if !powered && pct < 1.0 {
-            TurboState::Stopped
-        } else if pct >= 95.0 {
-            TurboState::AtSpeed
-        } else if powered {
-            TurboState::Accelerating
-        } else {
-            TurboState::Decelerating
+        let nominal = { *self.nominal_hz.lock().unwrap() };
+        let nominal = match nominal {
+            Some(n) => n,
+            None => {
+                let n = self.turbo_num(120).await?;
+                *self.nominal_hz.lock().unwrap() = Some(n);
+                n
+            }
         };
+        let hz     = self.turbo_num(203).await?;
+        let status = self.turbo_num(205).await? as i64;
+        if !self.serial_checked.load(Relaxed) { self.take_serial_control(status).await; }
+        let ma     = self.turbo_num(200).await.unwrap_or(0.0);
+        let temp   = self.turbo_num(204).await.ok();
 
-        Ok(TurboReading {
-            speed_pct: pct,
-            current_a: cur_units as f64 * 0.01,
-            temp_c:    temp_c.map(|t| t as f64),
-            state,
-            powered,
-        })
+        let speed_pct = if nominal > 0.0 { (hz / nominal * 100.0).clamp(0.0, 110.0) } else { 0.0 };
+        let (state, powered) = match status {
+            0 => (TurboState::Stopped, false),
+            1 => (TurboState::Stopped, true),     // start given, waiting on its interlock input
+            2 | 3 => (TurboState::Accelerating, true),
+            4 => (TurboState::Decelerating, false),
+            5 => (TurboState::AtSpeed, true),
+            _ => (TurboState::Faulted, false),
+        };
+        // A soft start the app gave has reached full speed: the first run is done.
+        let soft_start_completed = status == 5 && self.soft_pending.swap(false, Relaxed);
+        if soft_start_completed { self.first_done.store(true, Relaxed); }
+        Ok(TurboReading { speed_pct, current_a: ma / 1000.0, temp_c: temp, state, powered, soft_start_completed })
     }
+
+    fn outputs(&self) -> Outputs { *self.out.lock().unwrap() }
 
     async fn set_valve(&self, valve: Valve, open: bool) -> Result<()> {
-        let port_tpg = self.tpg.clone();
-        let port_tc  = self.tc.clone();
-        let addr = self.tc_addr;
-        let val_str = if open { "111111" } else { "000000" };
-
-        match (self.profile, valve) {
-            // HiPace 1200 + Duo profile (App A's wiring):
-            //   V1 (roughing) = TPG relay 1
-            //   V2 (foreline) = TC accessory output 788
-            //   V3 (vent)     = TC P012
-            //   Gate          = no-op (no separate chamber gate)
-            (PumpProfile::HiPace1200Duo, Valve::Roughing) => {
-                tokio::task::spawn_blocking(move || tpg_set_relay(&port_tpg, 1, open)).await
-                    .map_err(|e| anyhow!("relay set panic: {}", e))??;
+        let (drive, open_cmd, close_cmd) = self.set.valve(valve);
+        match drive {
+            ValveDrive::None => bail!("{} is not fitted (Settings)", valve.label()),
+            ValveDrive::Stage => {
+                let text = if open { open_cmd } else { close_cmd }.trim().to_string();
+                let link = self.link.clone();
+                blocking(move || {
+                    link.request(PI_CONTROLLER_COMMAND, &text, VALVE_REPLY_TIMEOUT).map_err(|e| anyhow!(e))
+                }).await
+                    .map_err(|e| { self.lose(valve); anyhow!("{}: {e} (position now unknown)", valve.label()) })?;
             }
-            (PumpProfile::HiPace1200Duo, Valve::Foreline) => {
-                tokio::task::spawn_blocking(move || tc_write(&port_tc, addr, 788, val_str)).await
-                    .map_err(|e| anyhow!("TC write panic: {}", e))??;
-            }
-            (PumpProfile::HiPace1200Duo, Valve::Vent) => {
-                tokio::task::spawn_blocking(move || tc_write(&port_tc, addr, 12, val_str)).await
-                    .map_err(|e| anyhow!("TC write panic: {}", e))??;
-            }
-            (PumpProfile::HiPace1200Duo, Valve::Gate) => {
-                // No physical gate on this profile; keep silent so the
-                // sequencer can issue Gate without special-casing.
-            }
-            // HiPace 800 + Scroll profile (App B's wiring):
-            //   Roughing = TPG relay 1
-            //   Foreline = TPG relay 2  (App B's "backing valve")
-            //   Vent     = TPG relay 4
-            //   Gate     = TPG relay 3
-            (PumpProfile::HiPace800Scroll, v) => {
-                let n: u8 = match v {
-                    Valve::Roughing => 1,
-                    Valve::Foreline => 2,
-                    Valve::Gate     => 3,
-                    Valve::Vent     => 4,
-                };
-                tokio::task::spawn_blocking(move || tpg_set_relay(&port_tpg, n, open)).await
-                    .map_err(|e| anyhow!("relay set panic: {}", e))??;
+            ValveDrive::TurboVent => {
+                let (port, addr) = (self.turbo.clone(), self.set.turbo_address);
+                blocking(move || {
+                    // Vent valve on command (not automatic on stop), then 1 = closed.
+                    agilent_write(&port, addr, 125, "1")?;
+                    agilent_write(&port, addr, 122, if open { "0" } else { "1" })
+                }).await
+                    .map_err(|e| { self.lose(valve); anyhow!("{}: {e} (position now unknown)", valve.label()) })?;
             }
         }
+        self.record(valve, open);
         Ok(())
     }
 
-    async fn set_turbo_power(&self, on: bool) -> Result<()> {
-        let port = self.tc.clone();
-        let addr = self.tc_addr;
-        let val  = if on { "111111" } else { "000000" };
-        tokio::task::spawn_blocking(move || tc_write(&port, addr, 10, val)).await
-            .map_err(|e| anyhow!("TC turbo power panic: {}", e))??;
+    async fn set_turbo(&self, on: bool) -> Result<()> {
+        let (port, addr) = (self.turbo.clone(), self.set.turbo_address);
+        // Soft start can only be set while the pump is stopped; a pump that is
+        // already turning just gets the start command.
+        let stopped = on && matches!(self.turbo_num(205).await.map(|s| s as i64), Ok(0) | Ok(1));
+        let mut soft = false;
+        if stopped {
+            let reason = self.soft_start_reason().await;
+            soft = reason.is_some();
+            let p = port.clone();
+            match blocking(move || agilent_soft_start(&p, addr, soft)).await {
+                Ok(switched) => {
+                    if switched {
+                        (self.log)("Turbo controller was in remote mode; switched it to serial operation (window 008)".into(), false);
+                    }
+                    if let Some(why) = reason {
+                        (self.log)(format!("Turbo soft start ({why}): it runs up in steps, about 30 min to full speed"), false);
+                    }
+                }
+                // Asked for a soft start and could not set it: do not start hard.
+                Err(e) if soft => bail!("Turbo: soft start not set ({e}); not started"),
+                // Soft start off but not writable (pump still turning): start anyway.
+                Err(e) => (self.log)(format!("Turbo: could not clear soft start ({e})"), true),
+            }
+        }
+        let switched = blocking(move || agilent_start_stop(&port, addr, on)).await
+            .map_err(|e| anyhow!("Turbo: {e}"))?;
+        if switched {
+            (self.log)("Turbo controller was in remote mode; switched it to serial operation (window 008)".into(), false);
+        }
+        self.serial_checked.store(true, Relaxed);
+        if on { if soft { self.soft_pending.store(true, Relaxed); } } else { self.soft_pending.store(false, Relaxed); }
         Ok(())
     }
 
-    async fn set_backing_pump(&self, on: bool) -> Result<()> {
-        // HiPace 1200 wiring: backing pump on TPG relay 5 (App A).
-        // HiPace 800 wiring:  scroll pump on TPG relay 5 too.
-        let port = self.tpg.clone();
-        tokio::task::spawn_blocking(move || tpg_set_relay(&port, 5, on)).await
-            .map_err(|e| anyhow!("backing pump set panic: {}", e))??;
+    async fn set_scroll(&self, on: bool) -> Result<()> {
+        if let Some(port) = self.scroll.clone() {
+            let addr = self.set.scroll_address;
+            let switched = blocking(move || agilent_start_stop(&port, addr, on)).await
+                .map_err(|e| anyhow!("Scroll pump: {e}"))?;
+            if switched {
+                (self.log)("Scroll pump was in remote mode; switched it to serial operation (window 008)".into(), false);
+            }
+        }
+        // Hand-switched: the operator has just confirmed it.
+        self.out.lock().unwrap().scroll_on = on;
         Ok(())
     }
+}
 
-    fn is_demo(&self) -> bool { false }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The START frame printed in the TV 1001 Navigator manual.
+    #[test]
+    fn start_frame_matches_the_manual() {
+        assert_eq!(agilent_frame(0, 0, true, "1"),
+                   vec![0x02, 0x80, 0x30, 0x30, 0x30, 0x31, 0x31, 0x03, 0x42, 0x33]);
+        assert_eq!(agilent_frame(0, 0, true, "0"),
+                   vec![0x02, 0x80, 0x30, 0x30, 0x30, 0x31, 0x30, 0x03, 0x42, 0x32]);
+    }
+
+    /// The SOFT-START ON / OFF frames printed in the manual (window 100).
+    #[test]
+    fn soft_start_frames_match_the_manual() {
+        assert_eq!(agilent_frame(0, 100, true, "1"),
+                   vec![0x02, 0x80, 0x31, 0x30, 0x30, 0x31, 0x31, 0x03, 0x42, 0x32]);
+        assert_eq!(agilent_frame(0, 100, true, "0"),
+                   vec![0x02, 0x80, 0x31, 0x30, 0x30, 0x31, 0x30, 0x03, 0x42, 0x33]);
+    }
+
+    #[test]
+    fn soft_start_extends_the_spin_up_timeout() {
+        let mut set = Settings { turbo_accel_timeout_s: 900, demo_mode: false,
+                                 turbo_first_soft_start_done: true, ..Settings::default() };
+        assert_eq!(set.turbo_spinup_timeout_s(), 900);
+        set.turbo_soft_start = true;
+        assert_eq!(set.turbo_spinup_timeout_s(), 2700);
+        set.turbo_accel_timeout_s = 0; // no timeout stays no timeout
+        assert_eq!(set.turbo_spinup_timeout_s(), 0);
+    }
+
+    /// A new pump's first run is always a soft start (real hardware only),
+    /// until that run has been recorded as done.
+    #[test]
+    fn first_run_is_a_soft_start() {
+        let mut set = Settings { turbo_accel_timeout_s: 900, demo_mode: false, ..Settings::default() };
+        assert!(set.soft_start_due(), "a new pump starts soft");
+        assert_eq!(set.turbo_spinup_timeout_s(), 2700);
+        set.turbo_first_soft_start_done = true;
+        assert!(!set.soft_start_due(), "later starts are normal");
+        set.turbo_soft_start = true;
+        assert!(set.soft_start_due(), "unless soft start is asked for");
+        let demo = Settings { demo_mode: true, ..Settings::default() };
+        assert!(!demo.soft_start_due(), "the simulator is not slowed down by it");
+    }
 }

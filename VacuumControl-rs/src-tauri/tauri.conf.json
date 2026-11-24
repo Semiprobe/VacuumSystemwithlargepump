@@ -13,14 +13,14 @@
   "app": {
     "windows": [
       {
-        "title": "Vacuum Control",
+        "title": "Vacuum System Control",
         "width": 980,
-        "height": 720,
+        "height": 790,
         "resizable": true,
         "fullscreen": false,
         "center": true,
-        "minWidth": 720,
-        "minHeight": 540,
+        "minWidth": 700,
+        "minHeight": 640,
         "decorations": true,
         "theme": "Light"
       }

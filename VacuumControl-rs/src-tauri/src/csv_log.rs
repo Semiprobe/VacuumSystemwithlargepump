@@ -1,5 +1,4 @@
-//! Per-session CSV log. Mirrors App B's behaviour but with a configurable
-//! directory (App B hardcoded C:\VacuumLogs). One file per session, named
+//! Per-session CSV log in a configurable directory. One file per session, named
 //! `<yyyyMMdd>_<HHmmss>.csv`. Polling code calls `log_row` once per tick
 //! when a writer is open; flush happens on each row so a crash doesn't
 //! lose the last few seconds.
@@ -13,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 const HEADER: &str =
-    "timestamp,pirani_mbar,ion_mbar,turbo_speed_pct,turbo_current_a,turbo_temp_c,turbo_state,seq_state,seq_message\n";
+    "timestamp,chamber_mbar,turbo_speed_pct,turbo_current_a,turbo_temp_c,turbo_state,scroll,roughing,backing,gate,vent,sequence_running\n";
 
 pub struct CsvLogger {
     inner: Mutex<Option<CsvWriter>>,
@@ -53,16 +52,14 @@ impl CsvLogger {
         let mut guard = self.inner.lock().unwrap();
         let Some(w) = guard.as_mut() else { return; };
         let ts = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
-        let pirani = s.pirani_mbar.map(|v| format!("{:.6e}", v)).unwrap_or_default();
-        let ion    = s.ion_mbar.map(|v| format!("{:.6e}", v)).unwrap_or_default();
-        let temp   = s.turbo_temp_c.map(|v| format!("{:.1}", v)).unwrap_or_default();
-        // seq_message can contain commas — quote it.
-        let msg_q = s.seq_message.replace('"', "\"\"");
+        let chamber = s.chamber_mbar.map(|v| format!("{:.6e}", v)).unwrap_or_default();
+        let temp    = s.turbo_temp_c.map(|v| format!("{:.1}", v)).unwrap_or_default();
+        let o = &s.outputs;
+        let b = |v: bool| if v { 1 } else { 0 };
         let line = format!(
-            "{},{},{},{:.2},{:.3},{},{:?},{:?},\"{}\"\n",
-            ts, pirani, ion,
-            s.turbo_speed_pct, s.turbo_current_a, temp,
-            s.turbo_state, s.seq_state, msg_q,
+            "{},{},{:.2},{:.3},{},{:?},{},{},{},{},{},{}\n",
+            ts, chamber, s.turbo_speed_pct, s.turbo_current_a, temp, s.turbo_state,
+            b(o.scroll_on), b(o.roughing), b(o.backing), b(o.gate), b(o.vent), b(s.sequence_running),
         );
         let _ = w.file.write_all(line.as_bytes());
         let _ = w.file.flush(); // flush every row — cheap, crash-safe

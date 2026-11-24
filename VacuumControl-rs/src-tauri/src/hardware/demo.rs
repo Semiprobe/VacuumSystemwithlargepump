@@ -1,53 +1,32 @@
-//! Demo simulator. Pulls heavily from App A's physics:
-//!   - Pressure approaches a target on a log scale (exponential decay
-//!     in log10 space) so it reads naturally from atmospheric down to
-//!     UHV without weird linear glitches near the floor.
-//!   - Turbo speed ramps with a first-order lag toward a target set by
-//!     whether power is on, foreline is open, etc.
+//! Demo simulator for the Agilent rig (see hardware/mod.rs for the plumbing).
 //!
-//! Real hardware impls live alongside (tpg366.rs, tc1200.rs); the
-//! sequencer talks to whichever via the `Hardware` trait.
+//! Chamber pressure moves on a log scale toward a target set by which valves
+//! are open and what is running, so it reads naturally from atmosphere down
+//! to high vacuum. Turbo speed and temperature follow first-order lags.
+//! The timings are shortened so a full pumpdown takes a couple of minutes.
 
-use super::{Hardware, PressureReading, TurboReading, Valve};
+use super::{Hardware, Outputs, TurboReading, Valve};
+use crate::settings::Settings;
 use crate::state::TurboState;
-use anyhow::Result;
+use anyhow::{bail, Result};
 use async_trait::async_trait;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-/// Mutable internals tracked between ticks. Wrapped in a Mutex inside an Arc
-/// so the polling task and the trait methods share one source of truth.
 struct DemoInner {
-    last_tick: Instant,
-    /// log10(mbar). Atmosphere ≈ 3 (1000 mbar); UHV ≈ -10.
-    log_pressure: f64,
-    /// 0..=100. Backed by simple first-order lag toward `target_speed_pct`.
-    speed_pct:    f64,
-    /// Bearing temperature (°C). Heats while pumping, cools otherwise.
-    temp_c:       f64,
+    last_tick:     Instant,
+    /// log10(mbar). Atmosphere ≈ 3.
+    log_pressure:  f64,
+    speed_pct:     f64,
+    temp_c:        f64,
     turbo_powered: bool,
-    backing_on:   bool,
-    v1_roughing:  bool,
-    v2_foreline:  bool,
-    v3_vent:      bool,
-    gate_open:    bool,
-}
-
-impl Default for DemoInner {
-    fn default() -> Self {
-        Self {
-            last_tick:     Instant::now(),
-            log_pressure:  3.0, // atmosphere
-            speed_pct:     0.0,
-            temp_c:        25.0,
-            turbo_powered: false,
-            backing_on:    false,
-            v1_roughing:   false,
-            v2_foreline:   false,
-            v3_vent:       false,
-            gate_open:     false,
-        }
-    }
+    out:           Outputs,
+    /// Which valves the configured rig has (Settings), so demo mode behaves
+    /// like it: an absent valve cannot be switched, and without a backing
+    /// valve the turbo exhaust is pumped whenever the scroll runs.
+    fitted:        [bool; 4],
+    /// Soft start (Settings): the turbo runs up several times more slowly.
+    soft_start:    bool,
 }
 
 #[derive(Clone)]
@@ -56,119 +35,113 @@ pub struct DemoHardware {
 }
 
 impl DemoHardware {
-    pub fn new() -> Self {
-        Self { inner: Arc::new(Mutex::new(DemoInner::default())) }
+    pub fn new(set: &Settings) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(DemoInner {
+                last_tick:     Instant::now(),
+                log_pressure:  3.0,
+                speed_pct:     0.0,
+                temp_c:        25.0,
+                turbo_powered: false,
+                out:           Outputs::default(),
+                fitted:        Valve::ALL.map(|v| set.fitted(v)),
+                soft_start:    set.turbo_soft_start,
+            })),
+        }
     }
 
-    /// Advance the simulation by however much wall time has passed since
-    /// `last_tick`. Called inside every read so the read returns a current
-    /// value without needing a separate background task.
+    /// Advance the simulation by the wall time since the last call.
     fn tick(&self) {
         let mut s = self.inner.lock().unwrap();
         let now = Instant::now();
         let dt = (now - s.last_tick).as_secs_f64().clamp(0.0, 1.0);
         s.last_tick = now;
 
-        // Pressure model: pick a log-space target and approach it. Targets
-        // mirror App A's tuning so timing in pump-down sequences feels real.
-        //   - V3 vent open: race back up to atmosphere fast (tau ≈ 8 s).
-        //   - V1 roughing + backing on: approach 5e-2 mbar (tau ≈ 60 s).
-        //   - V2 foreline + turbo at speed: approach 1e-7 (tau ≈ 90 s).
-        //   - Else: pressure drifts up slightly (real chambers leak / outgas).
-        let target = if s.v3_vent {
-            3.0
-        } else if s.v2_foreline && s.speed_pct > 80.0 {
-            -7.0
-        } else if s.v1_roughing && s.backing_on {
-            (5.0e-2_f64).log10()
+        let o = s.out;
+        let has_backing = s.fitted[1];
+        let backed   = o.scroll_on && (o.backing || !has_backing); // turbo exhaust is pumped
+        let gate     = o.gate || !s.fitted[2];                     // no gate valve: always open
+        let spinning = s.speed_pct > 80.0;
+        let (target, tau) = if o.vent {
+            (3.0, 6.0)                                     // back to atmosphere
+        } else if gate && spinning && backed {
+            (-7.0, 40.0)                                   // turbo on the chamber
+        } else if o.roughing && o.scroll_on {
+            ((1.2e-2_f64).log10(), 12.0)                   // roughing through the scroll
+        } else if gate && backed {
+            ((1.6e-2_f64).log10(), 20.0)                   // roughing through a stopped turbo
         } else {
-            // Slow drift up if isolated.
-            (s.log_pressure + 0.02).min(3.0)
+            ((s.log_pressure + 0.05).min(3.0), 600.0)      // isolated: slow leak up
         };
-        let tau = if s.v3_vent { 8.0 }
-                  else if s.v2_foreline && s.speed_pct > 80.0 { 90.0 }
-                  else if s.v1_roughing && s.backing_on { 60.0 }
-                  else { 1200.0 };
         s.log_pressure += (target - s.log_pressure) * (dt / tau).min(1.0);
 
-        // Turbo speed: needs power AND foreline support to spin up. Without
-        // foreline (or if backing pump off) it can't reach speed.
-        let speed_target = if s.turbo_powered && s.v2_foreline && s.backing_on {
-            100.0
-        } else if s.turbo_powered {
-            // Powered without backing: stall around 30% — common real failure mode.
-            30.0
-        } else {
-            0.0
+        // The turbo only reaches full speed with its exhaust pumped.
+        let speed_target = match (s.turbo_powered, backed) {
+            (true, true)  => 100.0,
+            (true, false) => 30.0,
+            (false, _)    => 0.0,
         };
-        let speed_tau = if s.turbo_powered { 25.0 } else { 18.0 };
+        let speed_tau = match (s.turbo_powered, s.soft_start) {
+            (true, false) => 10.0,
+            (true, true)  => 40.0,
+            (false, _)    => 12.0,
+        };
         s.speed_pct += (speed_target - s.speed_pct) * (dt / speed_tau).min(1.0);
         s.speed_pct = s.speed_pct.clamp(0.0, 100.0);
 
-        // Temperature: heats while spinning, cools otherwise. Asymptote at
-        // 60 °C in normal running, plenty of margin to App B's 85 °C limit.
-        let temp_target = 25.0 + (s.speed_pct / 100.0) * 35.0;
-        s.temp_c += (temp_target - s.temp_c) * (dt / 90.0).min(1.0);
-    }
-
-    fn turbo_state_for(speed: f64, powered: bool) -> TurboState {
-        match (powered, speed) {
-            (false, s) if s < 1.0  => TurboState::Stopped,
-            (false, _)             => TurboState::Decelerating,
-            (true,  s) if s >= 95.0 => TurboState::AtSpeed,
-            (true,  _)             => TurboState::Accelerating,
-        }
+        let temp_target = 25.0 + (s.speed_pct / 100.0) * 30.0;
+        s.temp_c += (temp_target - s.temp_c) * (dt / 40.0).min(1.0);
     }
 }
 
 #[async_trait]
 impl Hardware for DemoHardware {
-    async fn read_pressures(&self) -> Result<PressureReading> {
+    async fn read_chamber(&self) -> Result<Option<f64>> {
         self.tick();
-        let s = self.inner.lock().unwrap();
-        let p = 10f64.powf(s.log_pressure);
-        // Pirani spec: useful from ~1e-4 to 1000 mbar. Outside that range
-        // a real gauge reports over/under-range — represent as None.
-        let pirani = if (1.0e-4..=1100.0).contains(&p) { Some(p) } else { None };
-        // Ion gauge spec: ~1e-10 to 1e-2 mbar, AND it's only on when foreline
-        // is open and turbo at-speed (real interlock — no IG at high pressure).
-        let ig_ok = s.v2_foreline && s.speed_pct > 80.0 && p < 1.0e-2;
-        let ion = if ig_ok { Some(p) } else { None };
-        Ok(PressureReading { pirani_mbar: pirani, ion_mbar: ion })
+        let p = 10f64.powf(self.inner.lock().unwrap().log_pressure);
+        // A full-range gauge covers about 5e-9 .. 1000 mbar.
+        Ok(Some(p.clamp(5.0e-9, 1013.0)))
     }
 
     async fn read_turbo(&self) -> Result<TurboReading> {
         self.tick();
         let s = self.inner.lock().unwrap();
+        let state = match (s.turbo_powered, s.speed_pct) {
+            (false, v) if v < 1.0  => TurboState::Stopped,
+            (false, _)             => TurboState::Decelerating,
+            (true, v) if v >= 95.0 => TurboState::AtSpeed,
+            (true, _)              => TurboState::Accelerating,
+        };
         Ok(TurboReading {
-            speed_pct:  s.speed_pct,
-            current_a:  if s.turbo_powered { 0.5 + s.speed_pct * 0.025 } else { 0.0 },
-            temp_c:     Some(s.temp_c),
-            state:      Self::turbo_state_for(s.speed_pct, s.turbo_powered),
-            powered:    s.turbo_powered,
+            speed_pct: s.speed_pct,
+            current_a: if s.turbo_powered { 0.3 + (100.0 - s.speed_pct) * 0.02 } else { 0.0 },
+            temp_c:    Some(s.temp_c),
+            state,
+            powered:   s.turbo_powered,
+            soft_start_completed: false,
         })
     }
 
+    fn outputs(&self) -> Outputs { self.inner.lock().unwrap().out }
+
     async fn set_valve(&self, valve: Valve, open: bool) -> Result<()> {
+        self.tick();
         let mut s = self.inner.lock().unwrap();
-        match valve {
-            Valve::Roughing => s.v1_roughing = open,
-            Valve::Foreline => s.v2_foreline = open,
-            Valve::Vent     => s.v3_vent     = open,
-            Valve::Gate     => s.gate_open   = open,
-        }
+        let i = Valve::ALL.iter().position(|&v| v == valve).unwrap_or(0);
+        if !s.fitted[i] { bail!("{} is not fitted (Settings)", valve.label()); }
+        s.out.set_valve(valve, open);
         Ok(())
     }
 
-    async fn set_turbo_power(&self, on: bool) -> Result<()> {
+    async fn set_turbo(&self, on: bool) -> Result<()> {
+        self.tick();
         self.inner.lock().unwrap().turbo_powered = on;
         Ok(())
     }
 
-    async fn set_backing_pump(&self, on: bool) -> Result<()> {
-        self.inner.lock().unwrap().backing_on = on;
+    async fn set_scroll(&self, on: bool) -> Result<()> {
+        self.tick();
+        self.inner.lock().unwrap().out.scroll_on = on;
         Ok(())
     }
-
-    fn is_demo(&self) -> bool { true }
 }

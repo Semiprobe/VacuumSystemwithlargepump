@@ -1,395 +1,455 @@
 /**
- * VacuumControl — turbo pump + backing pump dashboard and pump-down/vent
- * sequencer for SemiProbe prober vacuum systems.
+ * Vacuum System Control — Agilent turbo + scroll pump, valves on the stage
+ * controller (through SemiServer) or the turbo controller.
  *
- * Two supported hardware profiles (selectable at runtime via Settings):
- *   * `HiPace1200Duo` — HiPace 1200 turbo + Duo 35 rotary, 3 valves
- *     (V1/V2/V3), dual gauge (Ion + Pirani).
- *   * `HiPace800Scroll` — HiPace 800 turbo + dry scroll pump, 4 valves
- *     (gate / backing / vent / scroll-relay), Pirani only.
+ * Only the valves the rig has are shown (Settings > Valves). A hand-switched
+ * scroll pump's button confirms what the operator did at the pump.
  *
- * UI shows live pressures, turbo speed/current, valve states, sequence
- * progress, and a CSV-export log. All hardware I/O happens in the Rust
- * backend through the `Hardware` trait (real impl talks to a Pfeiffer
- * TPG 366 gauge + TC 1200 turbo controller over RS232; demo impl
- * simulates log-scale pressure decay).
+ * Layout follows the vacuum_control_gui.html mock-up: status, manual controls
+ * and sequence progress across the top, the event log along the bottom.
+ *
+ * All the safety logic lives in the Rust backend (src-tauri/src/interlock.rs):
+ * every button asks the backend, which checks the interlocks against a fresh
+ * reading and refuses with the reason (shown red in the log) when not allowed.
+ * The buttons show what the backend reports, never a local guess.
  */
 
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { getCurrentWindow } from '@tauri-apps/api/window';
+import { createTrend } from './trend.js';
+import { createSchematic } from './schematic.js';
 
-// ── DOM scaffold ────────────────────────────────────────────────────────────
 const root = document.getElementById('app');
-root.className = 'app';
+root.className = 'container';
 root.innerHTML = `
-  <!-- Status panel (left) -->
-  <aside class="panel" id="status-panel">
-    <h2>System Status</h2>
+  <div class="header">
+    <h1>Vacuum System Control</h1>
+    <p>Agilent Turbo + Scroll Pump</p>
+    <div class="header__side">
+      <span class="mode-badge" id="server-badge" style="display:none"></span>
+      <span class="mode-badge" id="mode-badge">—</span>
+      <button class="header-btn" id="btn-theme" title="Switch light / dark">&#9680; Light</button>
+      <button class="header-btn" id="btn-settings" title="Settings">⚙ Settings</button>
+    </div>
+  </div>
 
-    <div class="metric">
-      <span class="metric__label">Pirani</span>
-      <span class="metric__value metric__value--big" id="pirani-val">— mbar</span>
-    </div>
-    <div class="metric">
-      <span class="metric__label">Ion Gauge</span>
-      <span class="metric__value metric__value--big" id="ion-val">— mbar</span>
-    </div>
+  <div class="main-content">
+    <!-- LEFT: readings + sequence progress -->
+    <div class="panel">
+      <h2>System Status</h2>
+      <div class="status-grid">
+        <div class="status-item"><span class="status-label">Chamber Pressure</span>
+          <span class="status-value pressure" id="pressure">— mbar</span></div>
+        <div class="status-item"><span class="status-label">Turbo Speed</span>
+          <span class="status-value speed" id="speed">0 %</span></div>
+        <div class="status-item"><span class="status-label">Turbo Temperature</span>
+          <span class="status-value temp" id="temp">— °C</span></div>
+        <div class="status-item"><span class="status-label">Turbo State</span>
+          <span class="status-value small" id="turbo-state">Stopped</span></div>
+      </div>
 
-    <h3>Turbo</h3>
-    <div class="metric">
-      <span class="metric__label">Speed</span>
-      <span class="metric__value" id="turbo-speed">— %</span>
-    </div>
-    <div class="metric">
-      <span class="metric__label">Current</span>
-      <span class="metric__value" id="turbo-current">— A</span>
-    </div>
-    <div class="metric">
-      <span class="metric__label">Temp</span>
-      <span class="metric__value" id="turbo-temp">— °C</span>
-    </div>
-    <div class="metric">
-      <span class="metric__label">State</span>
-      <span class="metric__value metric__value--small" id="turbo-state">Stopped</span>
-    </div>
-
-    <h3>Components</h3>
-    <div class="indicator"><span class="indicator__dot" id="dot-turbo"></span><span>Turbo power</span></div>
-    <div class="indicator"><span class="indicator__dot" id="dot-backing"></span><span>Backing pump</span></div>
-    <div class="indicator"><span class="indicator__dot" id="dot-v1"></span><span>V1 — roughing</span></div>
-    <div class="indicator"><span class="indicator__dot" id="dot-v2"></span><span>V2 — foreline</span></div>
-    <div class="indicator"><span class="indicator__dot" id="dot-v3"></span><span>V3 — vent</span></div>
-    <div class="indicator" id="row-gate" style="display:none">
-      <span class="indicator__dot" id="dot-gate"></span><span>Gate valve</span>
+      <h3 class="section-title">Sequence Progress</h3>
+      <div class="sequence-title" id="sequence-title">Idle</div>
+      <div class="progress-bar"><div class="progress-fill" id="progress-bar"></div><span class="progress-text" id="progress-text">0%</span></div>
+      <div class="sequence-status" id="sequence-status">Ready for operation</div>
     </div>
 
-    <h3>Mode</h3>
-    <div class="indicator"><span class="indicator__dot" id="dot-demo"></span><span id="mode-label">Demo</span></div>
-  </aside>
+    <!-- CENTRE: each component's state light + its manual button, then automatic control -->
+    <div class="panel">
+      <h2>Components &amp; Controls</h2>
+      ${[['scroll', 'Scroll Pump', 'start', 'START'], ['turbo', 'Turbo Pump', 'start', 'START'],
+         ['roughing', 'Roughing Valve', 'open', 'OPEN'], ['backing', 'Backing Valve', 'open', 'OPEN'],
+         ['gate', 'Gate Valve', 'open', 'OPEN'], ['vent', 'Vent Valve', 'open', 'OPEN']]
+        .map(([id, label, cls, text]) => `<div class="control-row" id="${id}-row">
+          <div class="status-dot" id="${id}-dot"></div><label>${label}</label>
+          <span class="state" id="comp-${id}"></span>
+          <button class="control-button ${cls}" id="${id}-btn">${text}</button></div>`).join('')}
 
-  <!-- Controls panel (middle) -->
-  <main class="panel">
-    <h2>Automated Sequences</h2>
-
-    <div class="row">
-      <button class="btn btn--primary btn--full" id="btn-pumpdown">▼ Pump Down</button>
-      <button class="btn btn--warn btn--full"    id="btn-vent">▲ Vent</button>
-    </div>
-    <button class="btn btn--danger btn--full" id="btn-abort">■ Abort / Safe State</button>
-
-    <div class="progress" id="progress-row">
-      <div class="progress__bar" id="progress-bar" style="width:0%"></div>
-      <div class="progress__text" id="progress-text">Idle — 0%</div>
-    </div>
-    <div class="seq-msg" id="seq-message">Idle</div>
-
-    <h2 style="margin-top:12px">Manual Controls</h2>
-
-    <h3>Pump</h3>
-    <div class="row">
-      <button class="btn btn--full" data-tgl="turbo">Turbo: OFF</button>
-      <button class="btn btn--full" data-tgl="backing">Backing: OFF</button>
+      <h3 class="section-title">Automatic Control</h3>
+      <div class="auto-row">
+        <button class="control-button auto" id="btn-pumpdown">START PUMPDOWN</button>
+        <button class="control-button auto" id="btn-vent">VENT CHAMBER</button>
+      </div>
+      <button class="control-button emergency" id="btn-estop">⚠ EMERGENCY STOP</button>
     </div>
 
-    <h3>Valves</h3>
-    <div class="row">
-      <button class="btn btn--full" data-valve="V1">V1: CLOSED</button>
-      <button class="btn btn--full" data-valve="V2">V2: CLOSED</button>
-    </div>
-    <div class="row">
-      <button class="btn btn--full" data-valve="V3">V3: CLOSED</button>
-      <button class="btn btn--full" data-valve="Gate" id="btn-gate" style="display:none">Gate: CLOSED</button>
+    <!-- MIDDLE: animated system diagram | live trend plot -->
+    <div class="panel schematic-panel" id="schematic"></div>
+    <div class="panel trend-panel" id="trend"></div>
+
+    <!-- BOTTOM LEFT: Event Log -->
+    <div class="log-container">
+      <h2>Event Log <button class="log-clear" id="btn-clear">Clear</button></h2>
+      <div id="log"></div>
     </div>
 
-    <button class="btn btn--ghost btn--full" id="btn-settings" style="margin-top:auto">⚙ Settings…</button>
-  </main>
-
-  <!-- Log panel (right) -->
-  <aside class="panel">
-    <h2>Log</h2>
-    <div class="log" id="log"></div>
-    <button class="btn btn--ghost" id="btn-clear">Clear</button>
-  </aside>
+    <!-- BOTTOM RIGHT: interlocks -->
+    <div class="panel interlock-panel">
+      <h2>Safety Interlocks</h2>
+      <ul class="interlocks" id="interlock-list"></ul>
+    </div>
+  </div>
 `;
 
-// ── Element refs ────────────────────────────────────────────────────────────
 const $ = (id) => document.getElementById(id);
-const piraniVal   = $('pirani-val');
-const ionVal      = $('ion-val');
-const turboSpeed  = $('turbo-speed');
-const turboCurrent= $('turbo-current');
-const turboTemp   = $('turbo-temp');
-const turboStateL = $('turbo-state');
-const dots = {
-  turbo:   $('dot-turbo'),
-  backing: $('dot-backing'),
-  v1: $('dot-v1'), v2: $('dot-v2'), v3: $('dot-v3'),
-  gate: $('dot-gate'),
-  demo: $('dot-demo'),
-};
-const modeLabel  = $('mode-label');
-const progressBar = $('progress-bar');
-const progressText= $('progress-text');
-const seqMessage  = $('seq-message');
-const logEl       = $('log');
+let sys = null;   // latest system-update from the backend
+const trend = createTrend($('trend'));
+const schematic = createSchematic($('schematic'));
 
-// ── Local mirror of system state (so toggle buttons know what to flip) ─────
-let systemState = {};
-let manualValveState = { V1: false, V2: false, V3: false, Gate: false };
-let manualPumpState  = { turbo: false, backing: false };
-
-// ── Logging helper ──────────────────────────────────────────────────────────
-function appendLog(line, level = '') {
-  const el = document.createElement('div');
-  el.className = 'log__line' + (level ? ` log__line--${level}` : '');
-  const ts = new Date().toLocaleTimeString();
-  el.textContent = `[${ts}] ${line}`;
-  logEl.appendChild(el);
-  logEl.scrollTop = logEl.scrollHeight;
-  // Cap at ~500 lines so the DOM doesn't bloat over a long session.
-  while (logEl.childElementCount > 500) logEl.removeChild(logEl.firstChild);
+// ── Log ─────────────────────────────────────────────────────────────────────
+function log(message, isError = false) {
+  const logDiv = $('log');
+  const entry = document.createElement('div');
+  entry.className = isError ? 'log-entry error' : 'log-entry';
+  const ts = document.createElement('span');
+  ts.className = 'timestamp';
+  ts.textContent = `[${new Date().toLocaleTimeString()}]`;
+  entry.append(ts, message);
+  logDiv.appendChild(entry);
+  while (logDiv.childElementCount > 500) logDiv.removeChild(logDiv.firstChild);
+  logDiv.scrollTop = logDiv.scrollHeight;
 }
+$('btn-clear').addEventListener('click', () => { $('log').innerHTML = ''; });
 
-// ── Format helpers ──────────────────────────────────────────────────────────
-function fmtMbar(v) {
+// ── Display ─────────────────────────────────────────────────────────────────
+function fmtPressure(v) {
   if (v == null || !isFinite(v)) return '— mbar';
-  if (v >= 1.0)   return `${v.toFixed(2)} mbar`;
-  if (v >= 1e-3)  return `${v.toExponential(2)} mbar`;
-  return `${v.toExponential(2)} mbar`;
+  return v >= 1 ? `${v.toFixed(2)} mbar` : `${v.toExponential(2)} mbar`;
 }
 
-function setIndicator(el, state) {
-  el.className = 'indicator__dot ' + ({
-    on:  'indicator__dot--on',
-    off: 'indicator__dot--off',
-    warn:'indicator__dot--warn',
-    err: 'indicator__dot--err',
-  }[state] || 'indicator__dot--off');
+const TURBO_STATE = {
+  Stopped: 'Stopped', Accelerating: 'Accelerating', AtSpeed: 'At speed',
+  Decelerating: 'Spinning down', Faulted: 'FAULT',
+};
+
+function setButton(id, on, onText, offText, onClass, offClass) {
+  const b = $(id);
+  b.textContent = on ? onText : offText;
+  b.className = `control-button ${on ? onClass : offClass}`;
+  return b;
 }
 
-// ── Subscribe to backend events ────────────────────────────────────────────
+function setComponent(id, active, text) {
+  $(`${id}-dot`).className = 'status-dot' + (active ? ' active' : '');
+  $(`comp-${id}`).textContent = text;
+}
+
+let lastError = null;
 listen('system-update', (ev) => {
-  systemState = ev.payload;
-  piraniVal.textContent = fmtMbar(systemState.pirani_mbar);
-  ionVal.textContent    = fmtMbar(systemState.ion_mbar);
-  turboSpeed.textContent  = `${(systemState.turbo_speed_pct ?? 0).toFixed(1)} %`;
-  turboCurrent.textContent= `${(systemState.turbo_current_a ?? 0).toFixed(2)} A`;
-  turboTemp.textContent   = systemState.turbo_temp_c == null ? '— °C' : `${systemState.turbo_temp_c.toFixed(1)} °C`;
-  turboStateL.textContent = systemState.turbo_state ?? 'Stopped';
+  sys = ev.payload;
+  trend.push(sys);
+  schematic.update(sys);
+  const o = sys.outputs;
 
-  setIndicator(dots.turbo,   systemState.turbo_powered ? 'on' : 'off');
-  setIndicator(dots.demo,    systemState.demo_mode     ? 'warn' : 'on');
-  modeLabel.textContent = systemState.demo_mode ? 'Demo Mode' : 'Hardware';
+  $('pressure').textContent = fmtPressure(sys.chamber_mbar);
+  $('speed').textContent = `${Math.round(sys.turbo_speed_pct)} %`;
+  $('temp').textContent = sys.turbo_temp_c == null ? '— °C' : `${sys.turbo_temp_c.toFixed(1)} °C`;
+  const ts = $('turbo-state');
+  ts.textContent = TURBO_STATE[sys.turbo_state] ?? sys.turbo_state;
+  ts.className = 'status-value small' + (sys.turbo_state === 'Faulted' ? ' fault' : '');
 
-  // Over-temp warning
-  if (systemState.turbo_temp_c != null && systemState.turbo_temp_c > 85) {
-    setIndicator(dots.turbo, 'err');
+  const lay = sys.layout ?? {};
+  const manualScroll = !!lay.scroll_manual;
+  setComponent('scroll', o.scroll_on, o.scroll_on ? (manualScroll ? 'On (by hand)' : 'Running') : 'Off');
+  for (const v of ['roughing', 'backing', 'gate', 'vent']) $(`${v}-row`).style.display = lay[v] === false ? 'none' : '';
+  setComponent('turbo', sys.turbo_powered, sys.turbo_powered ? 'Running' : (sys.turbo_speed_pct >= 1 ? 'Spinning down' : 'Off'));
+  const unk = o.unknown ?? {};
+  for (const v of ['roughing', 'backing', 'gate', 'vent']) {
+    setComponent(v, !unk[v] && o[v], unk[v] ? 'Unknown' : o[v] ? 'Open' : 'Closed');
   }
+
+  // Manual buttons: what each would do, and whether an interlock blocks it now.
+  const allowed = (i) => sys.interlocks[i]?.ok !== false;
+  if (manualScroll) {
+    setButton('scroll-btn', o.scroll_on, 'CONFIRM OFF', 'CONFIRM ON', 'stop', 'start')
+      .classList.toggle('blocked', o.scroll_on && !allowed(2));
+    $('scroll-btn').title = 'The scroll pump is switched at the pump. Press after switching it.';
+  } else {
+    setButton('scroll-btn', o.scroll_on, 'STOP', 'START', 'stop', 'start')
+      .classList.toggle('blocked', o.scroll_on && !allowed(2));
+    $('scroll-btn').title = '';
+  }
+  setButton('turbo-btn', sys.turbo_powered, 'STOP', 'START', 'stop', 'start')
+    .classList.toggle('blocked', !sys.turbo_powered && !allowed(0));
+  // An unknown valve offers CLOSE first: the safe way to find out.
+  setButton('roughing-btn', o.roughing || unk.roughing, 'CLOSE', 'OPEN', 'close', 'open')
+    .classList.toggle('blocked', !o.roughing && o.gate);
+  setButton('backing-btn', o.backing || unk.backing, 'CLOSE', 'OPEN', 'close', 'open')
+    .classList.toggle('blocked', o.backing && !allowed(2));
+  setButton('gate-btn', o.gate || unk.gate, 'CLOSE', 'OPEN', 'close', 'open')
+    .classList.toggle('blocked', !o.gate && !allowed(1));
+  setButton('vent-btn', o.vent || unk.vent, 'CLOSE', 'OPEN', 'close', 'open')
+    .classList.toggle('blocked', !o.vent && !allowed(3));
+
+  // A sequence is driving the rig: manual controls and new sequences are off.
+  const running = sys.sequence_running;
+  for (const id of ['scroll-btn', 'turbo-btn', 'roughing-btn', 'backing-btn', 'gate-btn', 'vent-btn',
+                    'btn-pumpdown', 'btn-vent']) {
+    $(id).disabled = running;
+  }
+  // A sequence may be waiting for the operator to confirm the scroll pump.
+  if (manualScroll) $('scroll-btn').disabled = false;
+
+  $('interlock-list').innerHTML = '';
+  for (const il of sys.interlocks) {
+    const li = document.createElement('li');
+    const rule = document.createElement('span');
+    rule.textContent = il.rule;
+    const chip = document.createElement('span');
+    chip.className = `chip ${il.ok ? 'ok' : 'blocked'}`;
+    chip.textContent = il.ok ? 'ALLOWED' : 'BLOCKED';
+    li.append(rule, chip);
+    $('interlock-list').appendChild(li);
+  }
+
+  const badge = $('mode-badge');
+  badge.textContent = sys.demo_mode ? 'DEMO MODE' : 'HARDWARE';
+  badge.className = 'mode-badge' + (sys.demo_mode ? ' mode-badge--demo' : '');
+  const sb = $('server-badge');
+  if (sys.semiserver == null) {
+    sb.style.display = 'none';
+  } else {
+    sb.style.display = '';
+    sb.textContent = sys.semiserver ? 'SEMISERVER' : 'NO SEMISERVER';
+    sb.className = 'mode-badge' + (sys.semiserver ? '' : ' mode-badge--demo');
+    sb.title = sys.semiserver ? 'Valves are switched through PILOT (command 59)'
+                              : 'Valves on the stage controller need PILOT / SemiServer running';
+  }
+
+  // Hardware errors repeat every poll while they last; log each one once.
+  if (sys.last_error && sys.last_error !== lastError) log(`ERROR: ${sys.last_error}`, true);
+  lastError = sys.last_error ?? null;
 });
 
-// Track the last seq state we *logged* so the log only gets one line per
-// phase transition, not one every 500 ms while waiting on a threshold.
-// The progress bar + status message still update every tick.
-let lastLoggedSeqState = null;
+// ── Sequence progress ───────────────────────────────────────────────────────
+let lastTitle = null;
 listen('seq-update', (ev) => {
   const u = ev.payload;
+  schematic.step(u);
   const pct = Math.round((u.progress ?? 0) * 100);
-  progressBar.style.width = `${pct}%`;
-  progressText.textContent = `${u.state} — ${pct}%`;
-  seqMessage.textContent = u.message || '';
-  if (u.state !== lastLoggedSeqState) {
-    appendLog(`[${u.state}] ${u.message}`, u.state === 'Aborted' ? 'warn' : 'info');
-    lastLoggedSeqState = u.state;
+  $('sequence-title').textContent = u.title;
+  $('progress-bar').style.width = `${pct}%`;
+  $('progress-text').textContent = `${pct}%`;
+  $('sequence-status').textContent = u.message;
+  if (u.title !== lastTitle) {
+    lastTitle = u.title;
+    if (u.state === 'Stopped') log(`!!! ${u.title.toUpperCase()}: ${u.message} !!!`, true);
+    else if (u.state === 'AtVacuum') log('=== PUMPDOWN SEQUENCE COMPLETE — system at high vacuum ===');
+    else if (u.state === 'Vented') log('=== VENT SEQUENCE COMPLETE ===');
+    else if (u.state !== 'Idle') log(`${u.title} — ${u.message}`);
   }
 });
+listen('seq-error', (ev) => log(`ERROR: ${ev.payload}`, true));
+listen('app-log', (ev) => log(ev.payload.error ? `ERROR: ${ev.payload.text}` : ev.payload.text, ev.payload.error));
 
-listen('seq-error', (ev) => {
-  appendLog(`Error: ${ev.payload}`, 'error');
-});
+// ── Controls ────────────────────────────────────────────────────────────────
+async function command(cmd, args, doneText) {
+  try {
+    await invoke(cmd, args);
+    if (doneText) log(doneText);
+  } catch (e) {
+    log(`ERROR: ${e}`, true);
+  }
+}
 
-// ── Sequence buttons ───────────────────────────────────────────────────────
-$('btn-pumpdown').addEventListener('click', async () => {
-  appendLog('User: start pump down', 'info');
-  try { await invoke('start_pump_down'); }
-  catch (e) { appendLog(`start_pump_down failed: ${e}`, 'error'); }
+$('scroll-btn').addEventListener('click', () => {
+  const on = !sys?.outputs.scroll_on;
+  const manual = sys?.layout?.scroll_manual;
+  command('set_scroll', { on }, manual
+    ? (on ? 'Scroll pump switched on by hand (confirmed)' : 'Scroll pump switched off by hand (confirmed)')
+    : (on ? 'Scroll pump started' : 'Scroll pump stopped'));
 });
-$('btn-vent').addEventListener('click', async () => {
-  appendLog('User: start vent', 'info');
-  try { await invoke('start_vent'); }
-  catch (e) { appendLog(`start_vent failed: ${e}`, 'error'); }
+$('turbo-btn').addEventListener('click', () => {
+  const on = !sys?.turbo_powered;
+  command('set_turbo', { on }, on ? 'Turbo pump starting…' : 'Turbo pump stopping…');
 });
-$('btn-abort').addEventListener('click', async () => {
-  appendLog('User: abort → safe state', 'warn');
-  try { await invoke('abort_sequence'); }
-  catch (e) { appendLog(`abort_sequence failed: ${e}`, 'error'); }
-});
-
-// ── Manual valve / pump toggles ────────────────────────────────────────────
-document.querySelectorAll('[data-valve]').forEach((btn) => {
-  const name = btn.dataset.valve;
-  btn.addEventListener('click', async () => {
-    const newOpen = !manualValveState[name];
-    try {
-      await invoke('set_valve', { name, open: newOpen });
-      manualValveState[name] = newOpen;
-      btn.textContent = `${name}: ${newOpen ? 'OPEN' : 'CLOSED'}`;
-      // Mirror into the indicator dot too.
-      const dot = name === 'Gate' ? dots.gate : dots[name.toLowerCase()];
-      if (dot) setIndicator(dot, newOpen ? 'on' : 'off');
-      appendLog(`Valve ${name} → ${newOpen ? 'OPEN' : 'CLOSED'}`);
-    } catch (e) { appendLog(`set_valve(${name}) failed: ${e}`, 'error'); }
+for (const [name, label] of [['roughing', 'Roughing'], ['backing', 'Backing'], ['gate', 'Gate'], ['vent', 'Vent']]) {
+  $(`${name}-btn`).addEventListener('click', () => {
+    const open = sys?.outputs.unknown?.[name] ? false : !sys?.outputs[name];
+    command('set_valve', { name, open }, `${label} valve ${open ? 'opened' : 'closed'}`);
   });
+}
+
+$('btn-pumpdown').addEventListener('click', () => {
+  log('=== STARTING PUMPDOWN SEQUENCE ===');
+  command('start_pump_down');
 });
-document.querySelectorAll('[data-tgl]').forEach((btn) => {
-  const which = btn.dataset.tgl;
-  btn.addEventListener('click', async () => {
-    const cmd = which === 'turbo' ? 'set_turbo_power' : 'set_backing_pump';
-    const newOn = !manualPumpState[which];
-    try {
-      await invoke(cmd, { on: newOn });
-      manualPumpState[which] = newOn;
-      btn.textContent = `${which === 'turbo' ? 'Turbo' : 'Backing'}: ${newOn ? 'ON' : 'OFF'}`;
-      appendLog(`${which} → ${newOn ? 'ON' : 'OFF'}`);
-    } catch (e) { appendLog(`${cmd} failed: ${e}`, 'error'); }
-  });
+$('btn-vent').addEventListener('click', () => {
+  log('=== STARTING VENT SEQUENCE ===');
+  command('start_vent');
+});
+$('btn-estop').addEventListener('click', () => {
+  lastTitle = null; // always log the stop, even twice in a row
+  command('emergency_stop');
 });
 
-// ── Settings dialog ─────────────────────────────────────────────────────────
+// ── Settings ────────────────────────────────────────────────────────────────
+const FIELDS = [
+  // [key, label, type]   type: text | num | port
+  ['h', 'Connection'],
+  ['demo_mode', 'Mode', 'demo'],
+  ['h', 'Turbo controller (Agilent TV 1001 Navigator / TwisTorr)'],
+  ['turbo_port', 'Serial port', 'port'],
+  ['turbo_baud', 'Baud rate', 'num'],
+  ['turbo_address', 'Address (0 on RS-232)', 'num'],
+  ['turbo_nominal_hz', 'Full speed, Hz (0 = read from controller)', 'num'],
+  ['turbo_soft_start', 'Soft start every time (~30 min run-up; for a pump that has stood a long time)', 'yesno'],
+  ['turbo_first_soft_start_done', 'First run of this pump (always a soft start)', 'firstrun'],
+  ['h', 'Scroll pump'],
+  ['scroll_control', 'Switched', 'scroll'],
+  ['scroll_port', 'Serial port (serial only)', 'port'],
+  ['scroll_baud', 'Baud rate', 'num'],
+  ['scroll_address', 'Address (0 on RS-232)', 'num'],
+  ['h', 'Gauge controller'],
+  ['gauge_type', 'Controller', 'gauge'],
+  ['gauge_port', 'Serial port', 'port'],
+  ['gauge_baud', 'Baud rate', 'num'],
+  ['gauge_index', 'XGS-600: chamber gauge (1 = first)', 'num'],
+  ['gauge_unit', 'XGS-600: pressure unit', 'unit'],
+  ['h', 'Valves (stage: open / close text sent to the stage controller, e.g. SB3 / CB3)'],
+  ['backing_drive', 'Backing valve (turbo to scroll)', 'drive'],
+  ['backing_open', 'Backing: open command', 'text'],
+  ['backing_close', 'Backing: close command', 'text'],
+  ['gate_drive', 'Gate valve (chamber to turbo)', 'drive'],
+  ['gate_open', 'Gate: open command', 'text'],
+  ['gate_close', 'Gate: close command', 'text'],
+  ['vent_drive', 'Vent valve (chamber)', 'drivevent'],
+  ['vent_open', 'Vent: open command', 'text'],
+  ['vent_close', 'Vent: close command', 'text'],
+  ['roughing_drive', 'Roughing valve', 'drive'],
+  ['roughing_open', 'Roughing: open command', 'text'],
+  ['roughing_close', 'Roughing: close command', 'text'],
+  ['semiserver_port', 'SemiServer port', 'num'],
+  ['h', 'Interlocks'],
+  ['turbo_start_max_mbar', 'Turbo starts at or below (mbar)', 'num'],
+  ['gate_open_max_mbar', 'Gate opens at or below (mbar)', 'num'],
+  ['gate_open_min_speed_pct', 'Gate opens at turbo speed ≥ (%)', 'num'],
+  ['turbo_stopped_pct', 'Turbo counts as stopped below (%)', 'num'],
+  ['turbo_overtemp_c', 'Turbo over-temperature trip (°C)', 'num'],
+  ['h', 'Sequences'],
+  ['at_vacuum_mbar', 'Pumpdown complete at (mbar)', 'num'],
+  ['vent_complete_mbar', 'Vent complete at (mbar)', 'num'],
+  ['vent_hold_s', 'Then keep venting for (s)', 'num'],
+  ['roughing_timeout_s', 'Roughing timeout (s, 0 = none)', 'num'],
+  ['turbo_accel_timeout_s', 'Turbo spin-up timeout (s; soft start adds 1800)', 'num'],
+  ['spindown_timeout_s', 'Turbo spin-down timeout (s)', 'num'],
+  ['vent_timeout_s', 'Vent timeout (s)', 'num'],
+  ['h', 'Logging'],
+  ['csv_log_dir', 'CSV log folder (blank = off)', 'text'],
+];
+
+// ── Light / dark theme (remembered per PC) ─────────────────────────────────
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  $('btn-theme').innerHTML = theme === 'light' ? '&#9680; Dark' : '&#9680; Light';
+  getCurrentWindow().setTheme(theme).catch(() => {});
+}
+let theme = 'dark';
+try { if (localStorage.getItem('vacuum-theme') === 'light') theme = 'light'; } catch {}
+applyTheme(theme);
+$('btn-theme').addEventListener('click', () => {
+  theme = theme === 'light' ? 'dark' : 'light';
+  applyTheme(theme);
+  try { localStorage.setItem('vacuum-theme', theme); } catch {}
+});
+
 $('btn-settings').addEventListener('click', openSettings);
 async function openSettings() {
-  let s;
-  try { s = await invoke('get_settings'); }
-  catch (e) { appendLog(`get_settings failed: ${e}`, 'error'); return; }
+  let s, ports = [];
+  try {
+    s = await invoke('get_settings');
+    ports = await invoke('list_serial_ports');
+  } catch (e) { log(`ERROR: ${e}`, true); return; }
 
   const overlay = document.createElement('div');
   overlay.className = 'dialog-overlay';
+  let body = '';
+  let open = false;
+  for (const [key, label, type] of FIELDS) {
+    if (key === 'h') {
+      if (open) body += '</div>';
+      body += `<h3>${label}</h3><div class="field-grid">`;
+      open = true;
+      continue;
+    }
+    let input;
+    if (type === 'demo') {
+      input = `<select id="f-${key}"><option value="true">Demo (simulated)</option>
+               <option value="false">Real hardware</option></select>`;
+    } else if (type === 'firstrun') {
+      input = `<select id="f-${key}"><option value="false">Not done yet: the next start is a soft start</option>
+               <option value="true">Done</option></select>`;
+    } else if (type === 'yesno') {
+      input = `<select id="f-${key}"><option value="false">Off</option>
+               <option value="true">On</option></select>`;
+    } else if (type === 'unit') {
+      input = `<select id="f-${key}"><option>Torr</option><option>Mbar</option><option>Pascal</option></select>`;
+    } else if (type === 'scroll') {
+      input = `<select id="f-${key}"><option value="Manual">By hand at the pump</option>
+               <option value="Serial">Serial (Agilent protocol)</option></select>`;
+    } else if (type === 'gauge') {
+      input = `<select id="f-${key}"><option value="Agc100">AGC-100</option>
+               <option value="Xgs600">XGS-600</option></select>`;
+    } else if (type === 'drive' || type === 'drivevent') {
+      input = `<select id="f-${key}"><option value="None">Not fitted</option>
+               <option value="Stage">Stage controller output (PILOT cmd 59)</option>
+               ${type === 'drivevent' ? '<option value="TurboVent">Turbo controller vent output</option>' : ''}</select>`;
+    } else if (type === 'port') {
+      input = `<input id="f-${key}" list="port-list" />`;
+    } else {
+      input = `<input id="f-${key}" ${type === 'num' ? 'type="number" step="any"' : ''} />`;
+    }
+    body += `<div class="field"><label for="f-${key}">${label}</label>${input}</div>`;
+  }
+  if (open) body += '</div>';
+
   overlay.innerHTML = `
     <div class="dialog">
-      <h2 style="margin:0;color:var(--amber);font-size:11px;letter-spacing:1px">SETTINGS</h2>
-      <div class="field-grid">
-        <div class="field">
-          <label>Pump profile</label>
-          <select id="s-profile">
-            <option value="HiPace1200Duo">HiPace 1200 + Duo 35</option>
-            <option value="HiPace800Scroll">HiPace 800 + Scroll</option>
-          </select>
-        </div>
-        <div class="field">
-          <label>Demo mode</label>
-          <select id="s-demo">
-            <option value="true">On (simulated)</option>
-            <option value="false">Off (real hardware)</option>
-          </select>
-        </div>
+      <div class="header"><h1>Settings</h1></div>
+      <div class="dialog__body">${body}
+        <datalist id="port-list">${ports.map((p) => `<option value="${p}">`).join('')}</datalist>
       </div>
-
-      <h3>Serial Ports</h3>
-      <div class="field-grid">
-        <div class="field"><label>TPG 366 port</label><input id="s-tpg-port"/></div>
-        <div class="field"><label>TPG 366 baud</label><input id="s-tpg-baud" type="number"/></div>
-        <div class="field"><label>TC 1200 port</label><input id="s-tc-port"/></div>
-        <div class="field"><label>TC 1200 baud</label><input id="s-tc-baud" type="number"/></div>
-        <div class="field"><label>TC 1200 address</label><input id="s-tc-addr" type="number" min="1" max="255"/></div>
-      </div>
-
-      <h3>Sequence Thresholds</h3>
-      <div class="field-grid">
-        <div class="field"><label>Crossover pressure (mbar)</label><input id="s-th-cross" type="number" step="0.001"/></div>
-        <div class="field"><label>At-vacuum pressure (mbar)</label><input id="s-th-vac" type="number" step="0.0000001"/></div>
-        <div class="field"><label>Turbo at-speed (%)</label><input id="s-th-spd" type="number" min="50" max="100"/></div>
-        <div class="field"><label>Spindown threshold (%)</label><input id="s-th-down" type="number" min="0" max="50"/></div>
-        <div class="field"><label>Vent complete (mbar)</label><input id="s-th-vent" type="number"/></div>
-        <div class="field"><label>Turbo over-temp (°C)</label><input id="s-th-temp" type="number"/></div>
-      </div>
-
-      <h3>Timeouts (seconds, 0 = none)</h3>
-      <div class="field-grid">
-        <div class="field"><label>Roughing</label><input id="s-to-rough" type="number"/></div>
-        <div class="field"><label>Turbo accel</label><input id="s-to-acc" type="number"/></div>
-        <div class="field"><label>Spindown</label><input id="s-to-down" type="number"/></div>
-        <div class="field"><label>Vent</label><input id="s-to-vent" type="number"/></div>
-      </div>
-
-      <h3>Logging</h3>
-      <div class="field"><label>CSV log directory (blank = disabled)</label><input id="s-csv"/></div>
-
       <div class="dialog__footer">
-        <button class="btn btn--ghost" id="s-cancel">Cancel</button>
-        <button class="btn btn--primary" id="s-save">Save</button>
+        <button class="control-button btn-plain" id="s-cancel">Cancel</button>
+        <button class="control-button start" id="s-save">Save</button>
       </div>
-    </div>
-  `;
+    </div>`;
   document.body.appendChild(overlay);
 
-  // Hydrate
-  $('s-profile').value = s.pump_profile;
-  $('s-demo').value    = String(s.demo_mode);
-  $('s-tpg-port').value = s.tpg_port;
-  $('s-tpg-baud').value = s.tpg_baud;
-  $('s-tc-port').value  = s.tc_port;
-  $('s-tc-baud').value  = s.tc_baud;
-  $('s-tc-addr').value  = s.tc_address;
-  $('s-th-cross').value = s.crossover_pressure_mbar;
-  $('s-th-vac').value   = s.at_vacuum_pressure_mbar;
-  $('s-th-spd').value   = s.turbo_at_speed_pct;
-  $('s-th-down').value  = s.turbo_spindown_pct;
-  $('s-th-vent').value  = s.vent_complete_mbar;
-  $('s-th-temp').value  = s.turbo_overtemp_c;
-  $('s-to-rough').value = s.roughing_timeout_s;
-  $('s-to-acc').value   = s.turbo_accel_timeout_s;
-  $('s-to-down').value  = s.spindown_timeout_s;
-  $('s-to-vent').value  = s.vent_timeout_s;
-  $('s-csv').value      = s.csv_log_dir;
+  for (const [key, , type] of FIELDS) {
+    if (key === 'h') continue;
+    $(`f-${key}`).value = ['demo', 'yesno', 'firstrun'].includes(type) ? String(s[key]) : s[key];
+  }
 
   $('s-cancel').addEventListener('click', () => overlay.remove());
   $('s-save').addEventListener('click', async () => {
-    const updated = {
-      pump_profile:           $('s-profile').value,
-      demo_mode:              $('s-demo').value === 'true',
-      tpg_port:               $('s-tpg-port').value,
-      tpg_baud:               +$('s-tpg-baud').value,
-      tc_port:                $('s-tc-port').value,
-      tc_baud:                +$('s-tc-baud').value,
-      tc_address:             +$('s-tc-addr').value,
-      crossover_pressure_mbar:+$('s-th-cross').value,
-      at_vacuum_pressure_mbar:+$('s-th-vac').value,
-      turbo_at_speed_pct:     +$('s-th-spd').value,
-      turbo_spindown_pct:     +$('s-th-down').value,
-      vent_complete_mbar:     +$('s-th-vent').value,
-      turbo_overtemp_c:       +$('s-th-temp').value,
-      roughing_timeout_s:     +$('s-to-rough').value,
-      turbo_accel_timeout_s:  +$('s-to-acc').value,
-      spindown_timeout_s:     +$('s-to-down').value,
-      vent_timeout_s:         +$('s-to-vent').value,
-      csv_log_dir:            $('s-csv').value,
-    };
+    const updated = { ...s };
+    for (const [key, , type] of FIELDS) {
+      if (key === 'h') continue;
+      const v = $(`f-${key}`).value;
+      updated[key] = ['demo', 'yesno', 'firstrun'].includes(type) ? v === 'true' : type === 'num' ? Number(v) : v;
+    }
     try {
       await invoke('save_settings', { settings: updated });
-      appendLog('Settings saved', 'info');
+      log('Settings saved');
       overlay.remove();
-      // Show / hide the gate valve UI based on profile.
-      reflectProfile(updated.pump_profile);
-    } catch (e) { appendLog(`save_settings failed: ${e}`, 'error'); }
+    } catch (e) {
+      log(`ERROR: ${e}`, true);
+      overlay.remove();
+    }
   });
 }
 
-function reflectProfile(profile) {
-  const showGate = profile === 'HiPace800Scroll';
-  $('row-gate').style.display = showGate ? 'flex' : 'none';
-  $('btn-gate').style.display = showGate ? '' : 'none';
-}
-
-$('btn-clear').addEventListener('click', () => {
-  logEl.innerHTML = '';
-});
-
-// ── Init ───────────────────────────────────────────────────────────────────
+// ── Start ───────────────────────────────────────────────────────────────────
 (async () => {
   try {
     const s = await invoke('get_settings');
-    reflectProfile(s.pump_profile);
-    appendLog(`Initialised — ${s.demo_mode ? 'DEMO' : 'HARDWARE'} mode, profile ${s.pump_profile}`, 'info');
+    log('System initialized');
+    log(s.demo_mode ? 'Demo mode — pumps, valves and gauge are simulated' : 'Connected to hardware');
+    if (!s.demo_mode) log('Valve positions are not read back: each valve shows Unknown until the app has switched it.');
+    log('Ready for operation');
   } catch (e) {
-    appendLog(`Init failed: ${e}`, 'error');
+    log(`ERROR: ${e}`, true);
   }
 })();

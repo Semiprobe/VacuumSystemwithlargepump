@@ -1,21 +1,25 @@
-//! VacuumControl Tauri backend.
+//! VacuumControl Tauri backend — Agilent turbo (TV 1001 Navigator / TwisTorr),
+//! scroll pump, AGC-100 / XGS-600 gauge, valves on the stage controller.
 //!
 //! Modules:
-//!   * `state`     — `SystemState`, `SeqState`, `PumpProfile`, etc.
-//!   * `settings`  — persisted config (COM ports, thresholds, log dir).
-//!   * `hardware`  — `Hardware` trait + `demo` and `real` implementations.
-//!   * `sequencer` — pump-down / vent state machine running in a tokio task.
+//!   * `state`     — `SystemState` sent to the UI, turbo / sequence enums.
+//!   * `settings`  — persisted config (serial ports, interlock limits, timeouts).
+//!   * `hardware`  — `Hardware` trait + `demo` simulator and `real` Agilent impl.
+//!   * `interlock` — the safety interlocks; every pump / valve change goes through it.
+//!   * `sequencer` — pumpdown / vent / emergency stop.
 //!   * `csv_log`   — per-session CSV logger.
-//!   * `commands`  — Tauri command surface (start/stop sequence, set valves,
-//!                   read state, save/load settings).
+//!   * `semiserver` — link to SemiServer, for valves on the stage controller.
+//!   * `commands`  — Tauri command surface.
 //!
-//! The polling loop ticks once per second, reads pressures + turbo state
-//! from the active `Hardware`, advances the `Sequencer` if running, writes
-//! a CSV row if logging, and emits a `state-update` event.
+//! The poll loop reads the rig every 250 ms, works out the interlock
+//! checklist, trips an emergency stop on turbo over-temperature, writes a
+//! CSV row, and emits `system-update`.
 
 mod commands;
 mod csv_log;
 mod hardware;
+mod interlock;
+mod semiserver;
 mod sequencer;
 mod settings;
 mod state;
@@ -23,9 +27,12 @@ mod state;
 use commands::AppState;
 use csv_log::CsvLogger;
 use hardware::demo::DemoHardware;
+use interlock::Snapshot;
 use sequencer::Sequencer;
 use settings::Settings;
-use state::{SystemState, TurboState};
+use hardware::Valve;
+use settings::ScrollControl;
+use state::{Layout, SystemState, TurboState};
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager};
 use tokio::time::{sleep, Duration};
@@ -34,46 +41,51 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let settings = Settings::load();
-            let system   = SystemState {
-                connected: true, // demo is always "connected"
-                demo_mode: settings.demo_mode,
-                ..SystemState::default()
-            };
-            let hw: Arc<dyn hardware::Hardware> = Arc::new(DemoHardware::new());
+            let mut settings = Settings::load();
+            let mut startup_error = None;
+            // Backend messages for the UI's event log ("app-log").
+            let log_handle = app.handle().clone();
+            let log: semiserver::LogFn = Arc::new(move |text: String, error: bool| {
+                let _ = log_handle.emit("app-log", serde_json::json!({ "text": text, "error": error }));
+            });
+            let link = semiserver::Link::new(log.clone());
+            let hw = commands::open_hardware(&settings, &link, &log).unwrap_or_else(|e| {
+                settings.demo_mode = true;
+                link.stop();
+                startup_error = Some(format!("Could not open the hardware: {e}. Running in demo mode."));
+                Arc::new(DemoHardware::new(&settings))
+            });
             let seq = Sequencer::new();
             let csv = Arc::new(CsvLogger::new());
-            // Best-effort open of the CSV session at startup. Empty dir => no-op.
             let _ = csv.open_session(&settings.csv_log_dir);
 
-            let app_state = AppState {
+            app.manage(AppState {
+                system:   Mutex::new(SystemState {
+                    demo_mode: settings.demo_mode,
+                    last_error: startup_error,
+                    ..SystemState::default()
+                }),
                 settings: Mutex::new(settings),
-                system:   Mutex::new(system),
                 hw:       Mutex::new(hw),
                 seq:      seq.clone(),
-                csv:      csv.clone(),
-            };
-            app.manage(app_state);
+                csv,
+                link,
+                log,
+            });
 
-            // Background poll: every 250 ms, ask the hardware for fresh
-            // readings, fold them into SystemState, and emit to the UI.
             let handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                run_poll_loop(handle).await;
-            });
+            tauri::async_runtime::spawn(async move { run_poll_loop(handle).await });
 
-            // Sequencer publishes a watch::Sender. Forward each new value
-            // into a tauri event so the UI's progress bar / phase label
-            // update without polling.
+            // Forward every sequencer update to the UI.
             let handle2 = app.handle().clone();
-            let mut rx  = seq.updates.subscribe();
-            tauri::async_runtime::spawn(async move {
-                while rx.changed().await.is_ok() {
-                    let upd = rx.borrow().clone();
-                    let _ = handle2.emit("seq-update", &upd_payload(&upd));
-                }
+            seq.set_listener(move |u| {
+                let _ = handle2.emit("seq-update", serde_json::json!({
+                    "state":    format!("{:?}", u.state),
+                    "title":    u.title,
+                    "progress": u.progress,
+                    "message":  u.message,
+                }));
             });
-
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -82,64 +94,94 @@ pub fn run() {
             commands::list_serial_ports,
             commands::get_system,
             commands::set_valve,
-            commands::set_turbo_power,
-            commands::set_backing_pump,
+            commands::set_turbo,
+            commands::set_scroll,
             commands::start_pump_down,
             commands::start_vent,
-            commands::abort_sequence,
+            commands::emergency_stop,
         ])
         .run(tauri::generate_context!())
         .expect("Vacuum Control failed to start");
 }
 
-/// Serializable shape of the sequencer update — `Debug, Clone` aren't enough
-/// to send through tauri's emit, so flatten to a plain JSON-friendly struct.
-fn upd_payload(u: &sequencer::SeqUpdate) -> serde_json::Value {
-    serde_json::json!({
-        "state":    format!("{:?}", u.state),
-        "progress": u.progress,
-        "message":  u.message,
-    })
-}
-
 async fn run_poll_loop(app: tauri::AppHandle) {
+    let mut overtemp_tripped = false;
     loop {
-        // Pull current refs without holding the AppState lock across await.
-        let (hw, demo_flag) = {
+        let (hw, set, seq) = {
             let st = app.state::<AppState>();
             let hw = st.hw.lock().unwrap().clone();
-            let demo = st.settings.lock().unwrap().demo_mode;
-            (hw, demo)
+            let set = st.settings.lock().unwrap().clone();
+            (hw, set, st.seq.clone())
         };
 
-        let pressures = hw.read_pressures().await.ok();
-        let turbo     = hw.read_turbo().await.ok();
+        let chamber = hw.read_chamber().await;
+        let turbo   = hw.read_turbo().await;
+        let outputs = hw.outputs();
 
-        // Fold into SystemState. We don't try to track valve state from the
-        // hardware here — the UI mirrors what the user / sequencer commanded.
-        // Real-hardware impls can override later if their controllers report
-        // valve states back.
+        // Over-temperature: stop the turbo, once per excursion.
+        let temp = turbo.as_ref().ok().and_then(|t| t.temp_c);
+        let hot = temp.is_some_and(|t| t >= set.turbo_overtemp_c);
+        if hot && !overtemp_tripped && turbo.as_ref().is_ok_and(|t| t.powered) {
+            overtemp_tripped = true;
+            let msg = format!("Turbo over-temperature ({:.1} °C, limit {:.1} °C)",
+                              temp.unwrap_or_default(), set.turbo_overtemp_c);
+            let _ = app.emit("seq-error", &msg);
+            seq.emergency_stop(&*hw, &set, &msg).await;
+        }
+        if !hot { overtemp_tripped = false; }
+
+        // The pump's first run (a soft start) reached full speed: remember it,
+        // so later starts are normal ones unless soft start is asked for.
+        if turbo.as_ref().is_ok_and(|t| t.soft_start_completed) && !set.turbo_first_soft_start_done {
+            let st = app.state::<AppState>();
+            let mut s = st.settings.lock().unwrap();
+            s.turbo_first_soft_start_done = true;
+            s.save();
+            (st.log)("Turbo first-run soft start complete: later starts are normal starts".into(), false);
+        }
+
         {
             let st = app.state::<AppState>();
             let mut s = st.system.lock().unwrap();
-            if let Some(p) = pressures {
-                s.pirani_mbar = p.pirani_mbar;
-                s.ion_mbar    = p.ion_mbar;
+            match &chamber {
+                Ok(p)  => s.chamber_mbar = *p,
+                Err(e) => { s.chamber_mbar = None; s.last_error = Some(format!("Gauge: {e}")); }
             }
-            if let Some(t) = turbo {
-                s.turbo_speed_pct = t.speed_pct;
-                s.turbo_current_a = t.current_a;
-                s.turbo_temp_c    = t.temp_c;
-                s.turbo_state     = t.state;
-                s.turbo_powered   = t.powered;
-            } else {
-                s.turbo_state = TurboState::Faulted;
+            match &turbo {
+                Ok(t) => {
+                    s.turbo_speed_pct = t.speed_pct;
+                    s.turbo_current_a = t.current_a;
+                    s.turbo_temp_c    = t.temp_c;
+                    s.turbo_state     = t.state;
+                    s.turbo_powered   = t.powered;
+                }
+                Err(e) => {
+                    s.turbo_state = TurboState::Faulted;
+                    s.last_error  = Some(format!("Turbo: {e}"));
+                }
             }
-            s.demo_mode = demo_flag;
-            // Push the row to the CSV log (no-op when no session is open).
-            let st = app.state::<AppState>();
+            s.outputs = outputs;
+            let snap = Snapshot {
+                chamber_mbar:  s.chamber_mbar,
+                speed_pct:     s.turbo_speed_pct,
+                turbo_powered: s.turbo_powered,
+                out:           outputs,
+            };
+            s.interlocks = interlock::status(&snap, &set);
+            s.sequence_running = seq.is_running();
+            s.demo_mode = set.demo_mode;
+            s.layout = Layout {
+                roughing: set.fitted(Valve::Roughing),
+                backing:  set.fitted(Valve::Backing),
+                gate:     set.fitted(Valve::Gate),
+                vent:     set.fitted(Valve::Vent),
+                scroll_manual: set.scroll_control == ScrollControl::Manual,
+            };
+            s.semiserver = (!set.demo_mode && set.uses_stage_valves()).then(|| st.link.is_connected());
             st.csv.log_row(&s);
             let _ = app.emit("system-update", &*s);
+            // An error is reported once; the UI logs it.
+            s.last_error = None;
         }
 
         sleep(Duration::from_millis(250)).await;
