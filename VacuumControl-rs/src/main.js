@@ -41,11 +41,13 @@ root.innerHTML = `
       <div class="status-grid">
         <div class="status-item"><span class="status-label">Chamber Pressure</span>
           <span class="status-value pressure" id="pressure">— mbar</span></div>
+        <div class="status-item" id="foreline-item"><span class="status-label">Foreline Pressure</span>
+          <span class="status-value pressure" id="foreline">— mbar</span></div>
         <div class="status-item"><span class="status-label">Turbo Speed</span>
           <span class="status-value speed" id="speed">0 %</span></div>
         <div class="status-item"><span class="status-label">Turbo Temperature</span>
           <span class="status-value temp" id="temp">— °C</span></div>
-        <div class="status-item"><span class="status-label">Turbo State</span>
+        <div class="status-item" id="turbo-state-item"><span class="status-label">Turbo State</span>
           <span class="status-value small" id="turbo-state">Stopped</span></div>
       </div>
 
@@ -143,6 +145,12 @@ listen('system-update', (ev) => {
   const o = sys.outputs;
 
   $('pressure').textContent = fmtPressure(sys.chamber_mbar);
+  // Foreline gauge (RGC-100), when the rig has one; the turbo state then
+  // takes the whole last row of the grid.
+  const hasForeline = !!sys.layout?.foreline;
+  $('foreline-item').style.display = hasForeline ? '' : 'none';
+  $('turbo-state-item').style.gridColumn = hasForeline ? 'span 2' : '';
+  $('foreline').textContent = fmtPressure(sys.foreline_mbar);
   $('speed').textContent = `${Math.round(sys.turbo_speed_pct)} %`;
   $('temp').textContent = sys.turbo_temp_c == null ? '— °C' : `${sys.turbo_temp_c.toFixed(1)} °C`;
   const ts = $('turbo-state');
@@ -307,6 +315,11 @@ const FIELDS = [
   ['gauge_baud', 'Baud rate', 'num'],
   ['gauge_index', 'XGS-600: chamber gauge (1 = first)', 'num'],
   ['gauge_unit', 'XGS-600: pressure unit', 'unit'],
+  ['h', 'Foreline gauge (531 on an RGC-100: the turbo starts only once it reads low enough)'],
+  ['foreline_gauge', 'Gauge', 'foreline'],
+  ['foreline_port', 'Serial port (RS-232, it only sends)', 'port'],
+  ['foreline_baud', 'Baud rate', 'num'],
+  ['foreline_unit', 'Unit of a reading that shows none', 'unit'],
   ['h', 'Valves (stage: open / close text sent to the stage controller, e.g. SB3 / CB3)'],
   ['backing_drive', 'Backing valve (turbo to scroll)', 'drive'],
   ['backing_open', 'Backing: open command', 'text'],
@@ -384,10 +397,13 @@ async function openSettings() {
       input = `<select id="f-${key}"><option value="false">Off</option>
                <option value="true">On</option></select>`;
     } else if (type === 'unit') {
-      input = `<select id="f-${key}"><option>Torr</option><option>Mbar</option><option>Pascal</option></select>`;
+      input = `<select id="f-${key}"><option>Torr</option><option value="MilliTorr">mTorr</option><option>Mbar</option><option>Pascal</option></select>`;
     } else if (type === 'scroll') {
       input = `<select id="f-${key}"><option value="Manual">By hand at the pump</option>
                <option value="Serial">Serial (Agilent protocol)</option></select>`;
+    } else if (type === 'foreline') {
+      input = `<select id="f-${key}"><option value="Rgc100">RGC-100 (RS-232)</option>
+               <option value="None">Not fitted / not connected</option></select>`;
     } else if (type === 'gauge') {
       input = `<select id="f-${key}"><option value="Agc100">AGC-100</option>
                <option value="Xgs600">XGS-600</option></select>`;

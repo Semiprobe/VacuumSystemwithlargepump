@@ -26,6 +26,8 @@ pub enum Action {
 #[derive(Debug, Clone, Copy)]
 pub struct Snapshot {
     pub chamber_mbar:  Option<f64>,
+    /// None also when the foreline gauge could not be read.
+    pub foreline_mbar: Option<f64>,
     pub speed_pct:     f64,
     pub turbo_powered: bool,
     pub out:           Outputs,
@@ -34,8 +36,12 @@ pub struct Snapshot {
 impl Snapshot {
     pub async fn read(hw: &dyn Hardware) -> Result<Self> {
         let chamber = hw.read_chamber().await?;
+        // A foreline gauge that cannot be read only blocks a turbo start,
+        // never closing a valve or stopping a pump.
+        let foreline = hw.read_foreline().await.ok().flatten();
         let t = hw.read_turbo().await?;
-        Ok(Self { chamber_mbar: chamber, speed_pct: t.speed_pct, turbo_powered: t.powered, out: hw.outputs() })
+        Ok(Self { chamber_mbar: chamber, foreline_mbar: foreline, speed_pct: t.speed_pct,
+                  turbo_powered: t.powered, out: hw.outputs() })
     }
 
     /// The turbo is powered or still spinning.
@@ -96,11 +102,25 @@ pub fn check(action: Action, s: &Snapshot, set: &Settings) -> Result<(), String>
             }
             must_be_closed(&s.out, Valve::Vent, "Close the vent valve first.")?;
             match p {
-                Some(v) if v <= set.turbo_start_max_mbar => Ok(()),
-                _ => Err(format!(
+                Some(v) if v <= set.turbo_start_max_mbar => {}
+                _ => return Err(format!(
                     "Chamber pressure too high to start the turbo ({p_txt}; must be at or below {}).",
                     fmt_mbar(set.turbo_start_max_mbar))),
             }
+            // The Aachen procedure: wait for the foreline gauge (the red panel)
+            // to reach the 1e-2 mbar range too, so the turbo starts against a
+            // pumped-down exhaust.
+            if set.has_foreline() {
+                match s.foreline_mbar {
+                    Some(v) if v <= set.turbo_start_max_mbar => {}
+                    Some(v) => return Err(format!(
+                        "Foreline pressure too high to start the turbo ({}; must be at or below {}).",
+                        if v >= 1.0 { format!("{v:.1} mbar") } else { format!("{v:.2e} mbar") },
+                        fmt_mbar(set.turbo_start_max_mbar))),
+                    None => return Err("Foreline gauge has no reading; the turbo starts only once it reads low enough.".into()),
+                }
+            }
+            Ok(())
         }
         Action::GateOpen => {
             must_be_closed(&s.out, Valve::Vent, "Close the vent valve first.")?;
@@ -174,11 +194,12 @@ pub fn valve_action(valve: Valve, open: bool) -> Option<Action> {
 pub fn status(s: &Snapshot, set: &Settings) -> Vec<InterlockStatus> {
     let row = |rule: String, action: Action| InterlockStatus { ok: check(action, s, set).is_ok(), rule };
     let backing = set.fitted(Valve::Backing);
+    let start_rule = format!("Start turbo: only at ≤ {}{}, scroll on{}", fmt_mbar(set.turbo_start_max_mbar),
+                             if set.has_foreline() { " (chamber and foreline)" } else { "" },
+                             if backing { ", backing open" } else { "" });
     let gate_rule = if !set.fitted(Valve::Gate) {
         return vec![
-            row(format!("Start turbo: only at ≤ {}, scroll on{}", fmt_mbar(set.turbo_start_max_mbar),
-                        if backing { ", backing open" } else { "" }),
-                Action::TurboStart),
+            row(start_rule.clone(), Action::TurboStart),
             InterlockStatus { rule: "Gate: none fitted, the turbo is open to the chamber".into(), ok: true },
             row(format!("Stop scroll{}: only with the turbo below {:.0}%",
                         if backing { " / close backing" } else { "" }, set.turbo_stopped_pct),
@@ -194,9 +215,7 @@ pub fn status(s: &Snapshot, set: &Settings) -> Vec<InterlockStatus> {
     };
     // Same order every time: the UI ties its buttons to these positions.
     vec![
-        row(format!("Start turbo: only at ≤ {}, scroll on{}", fmt_mbar(set.turbo_start_max_mbar),
-                    if backing { ", backing open" } else { "" }),
-            Action::TurboStart),
+        row(start_rule, Action::TurboStart),
         row(gate_rule, Action::GateOpen),
         row(format!("Stop scroll{}: only with the turbo below {:.0}%",
                     if backing { " / close backing" } else { "" }, set.turbo_stopped_pct),
@@ -239,7 +258,7 @@ mod tests {
     use crate::hardware::demo::DemoHardware;
 
     fn snap(p: f64, speed: f64, powered: bool, out: Outputs) -> Snapshot {
-        Snapshot { chamber_mbar: Some(p), speed_pct: speed, turbo_powered: powered, out }
+        Snapshot { chamber_mbar: Some(p), foreline_mbar: Some(p), speed_pct: speed, turbo_powered: powered, out }
     }
     fn backed() -> Outputs { Outputs { scroll_on: true, backing: true, ..Outputs::default() } }
 
@@ -266,6 +285,24 @@ mod tests {
         let mut s = snap(0.005, 0.0, false, backed());
         s.chamber_mbar = None;
         assert!(check(Action::TurboStart, &s, &set).is_err());
+    }
+
+    /// The foreline gauge (RGC-100) must read low too, when the rig has one.
+    #[test]
+    fn turbo_needs_a_low_foreline() {
+        let set = Settings::default();
+        assert!(set.has_foreline());
+        let mut s = snap(0.02, 0.0, false, backed());
+        assert!(check(Action::TurboStart, &s, &set).is_ok());
+        s.foreline_mbar = Some(0.5);
+        assert!(check(Action::TurboStart, &s, &set).unwrap_err().contains("Foreline"));
+        s.foreline_mbar = None;
+        assert!(check(Action::TurboStart, &s, &set).unwrap_err().contains("Foreline"));
+        // Without one, only the chamber counts.
+        let none = Settings { foreline_gauge: crate::settings::ForelineGauge::None, ..Settings::default() };
+        assert!(check(Action::TurboStart, &s, &none).is_ok());
+        // An unreadable foreline never blocks a safe action.
+        assert!(check(Action::BackingClose, &s, &set).is_ok());
     }
 
     #[test]

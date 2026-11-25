@@ -6,6 +6,8 @@
 //!   * Scroll pump: switched by hand (TriScroll 600), or over the same
 //!     protocol on its own port (IDP, TriScroll inverter).
 //!   * Gauge: FRG-700 on an AGC-100 (ASCII mnemonics) or an XGS-600.
+//!   * Foreline gauge: 531 thermocouple on an RGC-100, whose RS-232 output
+//!     only sends: a background thread keeps its latest reading.
 //!   * Valves: stage-controller outputs switched through SemiServer (PI
 //!     command 59), or the turbo controller's vent-valve output (window 122).
 //!     Valve positions are not read back: the app shows what it last sent.
@@ -40,13 +42,14 @@
 
 use super::{Hardware, Outputs, TurboReading, Valve};
 use crate::semiserver::{Link, LogFn};
-use crate::settings::{GaugeType, PressureUnit, ScrollControl, Settings, ValveDrive};
+use crate::settings::{ForelineGauge, GaugeType, PressureUnit, ScrollControl, Settings, ValveDrive};
 use crate::state::TurboState;
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
 use serialport::SerialPort;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 type Port = Arc<Mutex<Box<dyn SerialPort>>>;
@@ -55,12 +58,24 @@ type Port = Arc<Mutex<Box<dyn SerialPort>>>;
 const PI_CONTROLLER_COMMAND: u32 = 59;
 const VALVE_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn open_port(name: &str, baud: u32, what: &str) -> Result<Port> {
-    let p = serialport::new(name, baud)
+fn open_raw(name: &str, baud: u32, what: &str) -> Result<Box<dyn SerialPort>> {
+    serialport::new(name, baud)
         .timeout(Duration::from_millis(300))
         .open()
-        .map_err(|e| anyhow!("{what} on {name}: {e}"))?;
-    Ok(Arc::new(Mutex::new(p)))
+        .map_err(|e| {
+            let text = e.to_string().to_lowercase();
+            // Windows: "Access is denied." = another program has the port open.
+            if text.contains("denied") || text.contains("busy") {
+                anyhow!("{what} on {name}: the port is in use by another program. Close it \
+                         (for example Agilent A-Plus / T-Plus, or a terminal program) and try again")
+            } else {
+                anyhow!("{what} on {name}: {e}")
+            }
+        })
+}
+
+fn open_port(name: &str, baud: u32, what: &str) -> Result<Port> {
+    Ok(Arc::new(Mutex::new(open_raw(name, baud, what)?)))
 }
 
 /// Runs blocking serial I/O off the async runtime.
@@ -273,6 +288,113 @@ fn xgs_read_all(port: &Port) -> Result<Vec<Option<f64>>> {
     Ok(body.split(',').map(|v| v.trim().parse::<f64>().ok()).collect())
 }
 
+// ── RGC-100 (foreline) ──────────────────────────────────────────────────────
+// Its RS-232 port only transmits (9600 8N1, "the unit transmits but does not
+// receive"), sending the reading shown on its display in its current unit,
+// milliTorr or mbar. The exact text is not documented, so a line is read
+// tolerantly: the first number in it (with an "E-2" or a bare "-2" exponent)
+// and a unit word after it if there is one, otherwise `foreline_unit`.
+
+/// A line of the RGC-100's output as mbar. Ok(None): no number (over range,
+/// dashes); Err: a line that is not a reading.
+fn parse_rgc_line(line: &str, default_unit: PressureUnit) -> Result<Option<f64>, String> {
+    let up = line.trim().to_ascii_uppercase();
+    if up.is_empty() { return Err("empty line".into()); }
+    if up.contains("ATM") { return Ok(Some(1013.25)); }
+    let b = up.as_bytes();
+    let Some(start) = b.iter().position(|c| c.is_ascii_digit() || *c == b'.') else {
+        return Ok(None);
+    };
+    let neg = start > 0 && b[start - 1] == b'-';
+    let mut i = start;
+    while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') { i += 1; }
+    let mantissa: f64 = up[start..i].parse().map_err(|_| format!("'{line}'"))?;
+    // Exponent: "E-2", "E+02", "E2", or "-2" straight after the digits.
+    let mut exp = 0i32;
+    let mut j = i;
+    let has_e = j < b.len() && b[j] == b'E' && j + 1 < b.len()
+        && (b[j + 1].is_ascii_digit() || b[j + 1] == b'-' || b[j + 1] == b'+');
+    if has_e { j += 1; }
+    if j < b.len() && (b[j] == b'-' || b[j] == b'+') && j + 1 < b.len() && b[j + 1].is_ascii_digit() {
+        let sign = if b[j] == b'-' { -1 } else { 1 };
+        let mut k = j + 1;
+        while k < b.len() && b[k].is_ascii_digit() { k += 1; }
+        exp = sign * up[j + 1..k].parse::<i32>().map_err(|_| format!("'{line}'"))?;
+        i = k;
+    } else if has_e {
+        let mut k = j;
+        while k < b.len() && b[k].is_ascii_digit() { k += 1; }
+        exp = up[j..k].parse::<i32>().map_err(|_| format!("'{line}'"))?;
+        i = k;
+    }
+    if neg { return Err(format!("negative reading '{line}'")); }
+    let value = mantissa * 10f64.powi(exp);
+    let word: String = up[i..].chars().skip_while(|c| !c.is_ascii_alphabetic())
+        .take_while(|c| c.is_ascii_alphabetic()).collect();
+    let factor = match word.as_str() {
+        "MTORR" | "MT" | "MTOR" | "MICRON" | "MICRONS" | "MIC" | "U" => 1.333_224e-3,
+        "TORR" | "TOR" | "T" => 1.333_224,
+        "MBAR" | "MB" | "HPA" => 1.0,
+        "PA" => 0.01,
+        "KPA" => 10.0,
+        "BAR" => 1000.0,
+        _ => default_unit.to_mbar(),
+    };
+    Ok(Some(value * factor))
+}
+
+/// The newest foreline line, kept by a thread that owns the port.
+struct Latest { at: Instant, line: String, mbar: Result<Option<f64>, String> }
+
+struct ForelineReader {
+    latest: Arc<Mutex<Option<Latest>>>,
+    stop:   Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ForelineReader {
+    fn start(mut port: Box<dyn SerialPort>, unit: PressureUnit) -> Self {
+        let latest = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (l, st) = (latest.clone(), stop.clone());
+        let thread = std::thread::spawn(move || {
+            let mut buf = Vec::with_capacity(64);
+            let mut chunk = [0u8; 64];
+            while !st.load(Relaxed) {
+                let n = match port.read(&mut chunk) {
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::TimedOut => continue,
+                    Err(_) => { std::thread::sleep(Duration::from_millis(300)); continue; }
+                };
+                for &c in &chunk[..n] {
+                    if c == b'\r' || c == b'\n' {
+                        let line = String::from_utf8_lossy(&buf).trim().to_string();
+                        buf.clear();
+                        if !line.is_empty() {
+                            let mbar = parse_rgc_line(&line, unit);
+                            *l.lock().unwrap() = Some(Latest { at: Instant::now(), line, mbar });
+                        }
+                    } else if buf.len() < 128 {
+                        buf.push(c);
+                    }
+                }
+            }
+        });
+        Self { latest, stop, thread: Some(thread) }
+    }
+}
+
+impl Drop for ForelineReader {
+    /// Let go of the port, so new settings can open it again.
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+        if let Some(t) = self.thread.take() { let _ = t.join(); }
+    }
+}
+
+/// How old the last foreline line may be before the reading counts as lost.
+const FORELINE_STALE: Duration = Duration::from_secs(5);
+
 // ── Hardware ────────────────────────────────────────────────────────────────
 
 pub struct RealHardware {
@@ -283,6 +405,9 @@ pub struct RealHardware {
     gauge:       Port,
     /// AGC-100: mbar per unit of its display unit, read once.
     agc_factor:  Mutex<Option<f64>>,
+    foreline:    Option<ForelineReader>,
+    /// The first foreline reading has been logged (shows how it was read).
+    foreline_logged: AtomicBool,
     link:        Link,
     log:         LogFn,
     out:         Mutex<Outputs>,
@@ -308,6 +433,12 @@ impl RealHardware {
             ScrollControl::Manual => None,
             ScrollControl::Serial => Some(open_port(&set.scroll_port, set.scroll_baud, "Scroll pump")?),
         };
+        let foreline = match set.foreline_gauge {
+            ForelineGauge::None => None,
+            ForelineGauge::Rgc100 => Some(ForelineReader::start(
+                open_raw(&set.foreline_port, set.foreline_baud, "Foreline gauge (RGC-100)")?,
+                set.foreline_unit)),
+        };
         if set.uses_stage_valves() { link.start(set.semiserver_port); } else { link.stop(); }
         // No position feedback: every fitted valve is unknown until commanded.
         let mut out = Outputs::default();
@@ -319,6 +450,8 @@ impl RealHardware {
             scroll,
             gauge,
             agc_factor: Mutex::new(None),
+            foreline,
+            foreline_logged: AtomicBool::new(false),
             link,
             log,
             out: Mutex::new(out),
@@ -403,6 +536,31 @@ impl Hardware for RealHardware {
                 Ok(all.get(index).copied().flatten().map(|v| v * unit.to_mbar()))
             }
         }
+    }
+
+    async fn read_foreline(&self) -> Result<Option<f64>> {
+        let Some(reader) = &self.foreline else { return Ok(None) };
+        let guard = reader.latest.lock().unwrap();
+        let Some(latest) = guard.as_ref() else {
+            bail!("RGC-100: nothing received yet (check its RS-232 cable, and that it has the RS-232 option; it sends at 9600 baud)");
+        };
+        if latest.at.elapsed() > FORELINE_STALE {
+            bail!("RGC-100: readings stopped arriving (check its RS-232 cable and power)");
+        }
+        let value = match latest.mbar.clone() {
+            Ok(v) => v,
+            Err(_) => {
+                if !self.foreline_logged.swap(true, Relaxed) {
+                    (self.log)(format!("Foreline gauge (RGC-100) sends '{}', which is not a pressure reading", latest.line), true);
+                }
+                bail!("RGC-100: its output is not a pressure reading (check the baud rate: 9600)");
+            }
+        };
+        if !self.foreline_logged.swap(true, Relaxed) {
+            let shown = value.map(|v| format!("{v:.2e} mbar")).unwrap_or_else(|| "no reading (over range)".into());
+            (self.log)(format!("Foreline gauge (RGC-100) sends '{}': read as {shown}", latest.line), false);
+        }
+        Ok(value)
     }
 
     async fn read_turbo(&self) -> Result<TurboReading> {
@@ -534,6 +692,25 @@ mod tests {
                    vec![0x02, 0x80, 0x31, 0x30, 0x30, 0x31, 0x31, 0x03, 0x42, 0x32]);
         assert_eq!(agilent_frame(0, 100, true, "0"),
                    vec![0x02, 0x80, 0x31, 0x30, 0x30, 0x31, 0x30, 0x03, 0x42, 0x33]);
+    }
+
+    /// The RGC-100's output text is not documented: the likely forms all read.
+    #[test]
+    fn rgc_lines_read_in_any_likely_format() {
+        let mbar = PressureUnit::Mbar;
+        let close = |a: Option<f64>, b: f64| (a.unwrap() - b).abs() <= b * 1e-6;
+        assert!(close(parse_rgc_line("1.2E-2", mbar).unwrap(), 1.2e-2));
+        assert!(close(parse_rgc_line(" 1.2E-02 MBAR", mbar).unwrap(), 1.2e-2));
+        assert!(close(parse_rgc_line("1.2-2", mbar).unwrap(), 1.2e-2));
+        assert!(close(parse_rgc_line("37 MT", mbar).unwrap(), 37.0 * 1.333_224e-3));
+        assert!(close(parse_rgc_line("37 mTorr", mbar).unwrap(), 37.0 * 1.333_224e-3));
+        assert!(close(parse_rgc_line("760 TORR", mbar).unwrap(), 760.0 * 1.333_224));
+        assert!(close(parse_rgc_line("1.0E+3", mbar).unwrap(), 1000.0));
+        assert!(close(parse_rgc_line("ATM", mbar).unwrap(), 1013.25));
+        // A line without a unit is in the configured one.
+        assert!(close(parse_rgc_line("37", PressureUnit::MilliTorr).unwrap(), 37.0 * 1.333_224e-3));
+        assert_eq!(parse_rgc_line("----", mbar).unwrap(), None);
+        assert!(parse_rgc_line("", mbar).is_err());
     }
 
     #[test]

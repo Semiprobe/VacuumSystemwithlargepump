@@ -17,6 +17,10 @@ struct DemoInner {
     last_tick:     Instant,
     /// log10(mbar). Atmosphere ≈ 3.
     log_pressure:  f64,
+    /// Foreline (backing line) pressure, log10(mbar).
+    log_foreline:  f64,
+    /// The rig has a foreline gauge (Settings).
+    has_foreline:  bool,
     speed_pct:     f64,
     temp_c:        f64,
     turbo_powered: bool,
@@ -40,6 +44,8 @@ impl DemoHardware {
             inner: Arc::new(Mutex::new(DemoInner {
                 last_tick:     Instant::now(),
                 log_pressure:  3.0,
+                log_foreline:  3.0,
+                has_foreline:  set.has_foreline(),
                 speed_pct:     0.0,
                 temp_c:        25.0,
                 turbo_powered: false,
@@ -75,6 +81,24 @@ impl DemoHardware {
         };
         s.log_pressure += (target - s.log_pressure) * (dt / tau).min(1.0);
 
+        // Foreline: the scroll pump's side of the backing valve. A TriScroll
+        // 600 bottoms out at 9.3e-3 mbar; with the backing valve open and the
+        // turbo stopped it follows the chamber; a running turbo exhausts a
+        // little gas into it.
+        let open_to_turbo = o.backing || !has_backing;
+        let (f_target, f_tau) = if backed && spinning {
+            ((2.0e-2_f64).log10(), 5.0)
+        } else if backed {
+            (s.log_pressure.max((9.3e-3_f64).log10()), 2.0)
+        } else if o.scroll_on {
+            ((9.3e-3_f64).log10(), 4.0)
+        } else if open_to_turbo && gate && !spinning {
+            (s.log_pressure, 3.0)                          // no pump: shares the chamber's pressure
+        } else {
+            ((s.log_foreline + 0.05).min(3.0), 600.0)      // isolated: slow leak up
+        };
+        s.log_foreline += (f_target - s.log_foreline) * (dt / f_tau).min(1.0);
+
         // The turbo only reaches full speed with its exhaust pumped.
         let speed_target = match (s.turbo_powered, backed) {
             (true, true)  => 100.0,
@@ -101,6 +125,14 @@ impl Hardware for DemoHardware {
         let p = 10f64.powf(self.inner.lock().unwrap().log_pressure);
         // A full-range gauge covers about 5e-9 .. 1000 mbar.
         Ok(Some(p.clamp(5.0e-9, 1013.0)))
+    }
+
+    async fn read_foreline(&self) -> Result<Option<f64>> {
+        self.tick();
+        let s = self.inner.lock().unwrap();
+        if !s.has_foreline { return Ok(None); }
+        // A 531 thermocouple gauge reads 1e-3 .. 760 Torr.
+        Ok(Some(10f64.powf(s.log_foreline).clamp(1.3e-3, 1013.0)))
     }
 
     async fn read_turbo(&self) -> Result<TurboReading> {

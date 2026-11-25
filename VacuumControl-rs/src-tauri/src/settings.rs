@@ -8,6 +8,8 @@ pub enum PressureUnit {
     Torr,
     Mbar,
     Pascal,
+    /// milliTorr (= micron), as rough-vacuum gauges like the RGC-100 show it.
+    MilliTorr,
 }
 
 impl PressureUnit {
@@ -17,6 +19,7 @@ impl PressureUnit {
             PressureUnit::Torr   => 1.333_224,
             PressureUnit::Mbar   => 1.0,
             PressureUnit::Pascal => 0.01,
+            PressureUnit::MilliTorr => 1.333_224e-3,
         }
     }
 }
@@ -30,6 +33,18 @@ pub enum GaugeType {
     Agc100,
     /// Agilent XGS-600 multi-gauge controller.
     Xgs600,
+}
+
+/// The foreline (backing line) gauge, between the backing valve and the
+/// scroll pump.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum ForelineGauge {
+    /// No foreline gauge read by the app.
+    None,
+    /// Agilent / Varian RGC-100 with a 531 thermocouple tube: its RS-232
+    /// output only sends (9600 8N1), a reading at a time in its display unit.
+    #[default]
+    Rgc100,
 }
 
 /// How the scroll (backing) pump is switched.
@@ -102,6 +117,15 @@ pub struct Settings {
     /// XGS-600: the unit it is set to report in.
     pub gauge_unit:     PressureUnit,
 
+    /// Foreline gauge (531 tube on an RGC-100), the "red panel" of the Aachen
+    /// procedure: the turbo starts only once it, too, is in the 1e-2 mbar range.
+    pub foreline_gauge: ForelineGauge,
+    pub foreline_port:  String,
+    pub foreline_baud:  u32,
+    /// The unit of a reading that does not name its own (the RGC-100 shows
+    /// milliTorr or mbar, whichever it is set to).
+    pub foreline_unit:  PressureUnit,
+
     // ── Valves ────────────────────────────────────────────────────────────
     pub roughing_drive: ValveDrive,
     pub roughing_open:  String,
@@ -120,7 +144,8 @@ pub struct Settings {
     pub semiserver_port: u16,
 
     // ── Interlocks ────────────────────────────────────────────────────────
-    /// The turbo will not start above this chamber pressure.
+    /// The turbo will not start above this chamber pressure (nor above it on
+    /// the foreline gauge, when there is one).
     pub turbo_start_max_mbar:   f64,
     /// The gate valve opens only at or above this turbo speed …
     pub gate_open_min_speed_pct: f64,
@@ -173,6 +198,13 @@ impl Default for Settings {
             gauge_baud:  115200,
             gauge_index: 1,
             gauge_unit:  PressureUnit::Torr,
+
+            // The 531 gauge on the RGC-100 (Vacuum Setup 3.pptx). Its port is
+            // chosen in Settings, or the gauge is set to Not fitted.
+            foreline_gauge: ForelineGauge::Rgc100,
+            foreline_port:  String::new(),
+            foreline_baud:  9600,
+            foreline_unit:  PressureUnit::Mbar,
 
             roughing_drive: ValveDrive::None,
             roughing_open:  String::new(),
@@ -255,6 +287,11 @@ impl Settings {
         }
     }
 
+    /// The app reads a foreline gauge.
+    pub fn has_foreline(&self) -> bool {
+        self.foreline_gauge != ForelineGauge::None
+    }
+
     /// Any valve needs the SemiServer link.
     pub fn uses_stage_valves(&self) -> bool {
         Valve::ALL.iter().any(|&v| self.valve(v).0 == ValveDrive::Stage)
@@ -273,6 +310,9 @@ impl Settings {
         }
         if self.scroll_control == ScrollControl::Serial && self.scroll_port.trim().is_empty() {
             return Err("Scroll pump: choose its serial port, or set it to hand-switched.".into());
+        }
+        if self.has_foreline() && self.foreline_port.trim().is_empty() {
+            return Err("Foreline gauge (RGC-100): choose its serial port, or set it to Not fitted.".into());
         }
         Ok(())
     }

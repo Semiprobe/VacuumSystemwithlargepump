@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 const HEADER: &str =
-    "timestamp,chamber_mbar,turbo_speed_pct,turbo_current_a,turbo_temp_c,turbo_state,scroll,roughing,backing,gate,vent,sequence_running\n";
+    "timestamp,chamber_mbar,foreline_mbar,turbo_speed_pct,turbo_current_a,turbo_temp_c,turbo_state,scroll,roughing,backing,gate,vent,sequence_running\n";
 
 pub struct CsvLogger {
     inner: Mutex<Option<CsvWriter>>,
@@ -53,12 +53,13 @@ impl CsvLogger {
         let Some(w) = guard.as_mut() else { return; };
         let ts = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
         let chamber = s.chamber_mbar.map(|v| format!("{:.6e}", v)).unwrap_or_default();
+        let foreline = s.foreline_mbar.map(|v| format!("{:.6e}", v)).unwrap_or_default();
         let temp    = s.turbo_temp_c.map(|v| format!("{:.1}", v)).unwrap_or_default();
         let o = &s.outputs;
         let b = |v: bool| if v { 1 } else { 0 };
         let line = format!(
-            "{},{},{:.2},{:.3},{},{:?},{},{},{},{},{},{}\n",
-            ts, chamber, s.turbo_speed_pct, s.turbo_current_a, temp, s.turbo_state,
+            "{},{},{},{:.2},{:.3},{},{:?},{},{},{},{},{},{}\n",
+            ts, chamber, foreline, s.turbo_speed_pct, s.turbo_current_a, temp, s.turbo_state,
             b(o.scroll_on), b(o.roughing), b(o.backing), b(o.gate), b(o.vent), b(s.sequence_running),
         );
         let _ = w.file.write_all(line.as_bytes());

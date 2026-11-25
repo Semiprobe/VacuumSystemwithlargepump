@@ -14,7 +14,8 @@
 //! Aachen SA-8 VP, which has only the gate ("turbo valve") and vent valves.
 //!
 //! One full-range gauge (e.g. FRG-700) on the chamber, read through an
-//! AGC-100 or XGS-600 gauge controller.
+//! AGC-100 or XGS-600 gauge controller, and optionally a foreline gauge
+//! (531 thermocouple on an RGC-100) between the backing valve and the scroll.
 
 pub mod demo;
 pub mod real;
@@ -109,6 +110,9 @@ impl Outputs {
 pub trait Hardware: Send + Sync {
     /// Chamber pressure in mbar; None when the gauge is over/under range or off.
     async fn read_chamber(&self) -> Result<Option<f64>>;
+    /// Foreline pressure in mbar; None when the rig has no foreline gauge or
+    /// it is over / under range.
+    async fn read_foreline(&self) -> Result<Option<f64>>;
     async fn read_turbo(&self)   -> Result<TurboReading>;
     fn outputs(&self) -> Outputs;
 

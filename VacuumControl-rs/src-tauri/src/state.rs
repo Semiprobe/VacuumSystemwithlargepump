@@ -29,6 +29,9 @@ pub enum SeqState {
 pub struct SystemState {
     /// Chamber pressure in mbar. None when the gauge has no valid reading.
     pub chamber_mbar:    Option<f64>,
+    /// Foreline pressure in mbar. None when there is no foreline gauge or no
+    /// valid reading.
+    pub foreline_mbar:   Option<f64>,
 
     pub turbo_speed_pct: f64,
     pub turbo_current_a: f64,
@@ -59,4 +62,6 @@ pub struct Layout {
     pub vent:     bool,
     /// The scroll pump is switched by hand; its button confirms instead.
     pub scroll_manual: bool,
+    /// The rig has a foreline gauge.
+    pub foreline: bool,
 }

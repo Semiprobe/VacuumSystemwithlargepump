@@ -15,6 +15,22 @@ use tokio::sync::watch;
 use tokio::time::{sleep, Duration, Instant};
 
 /// "0.01 mbar", "1e-5 mbar".
+/// Which gauges roughing waits on, for the progress message.
+fn on_gauges(set: &Settings) -> &'static str {
+    if set.has_foreline() { " on the chamber and foreline gauges" } else { "" }
+}
+
+/// Roughed far enough to start the turbo: the chamber, and the foreline gauge
+/// when there is one (the Aachen procedure waits for that one, the red panel).
+/// A foreline gauge that cannot be read is an error, not a wait.
+async fn roughed(hw: &dyn Hardware, set: &Settings, target: f64) -> Result<bool> {
+    if !hw.read_chamber().await?.is_some_and(|p| p <= target) { return Ok(false); }
+    if !set.has_foreline() { return Ok(true); }
+    Ok(hw.read_foreline().await
+        .map_err(|e| anyhow!("Foreline gauge: {e}"))?
+        .is_some_and(|p| p <= target))
+}
+
 fn fmt(mbar: f64) -> String {
     if mbar >= 0.01 { format!("{mbar} mbar") } else { format!("{mbar:.0e} mbar") }
 }
@@ -132,10 +148,10 @@ impl Sequencer {
 
         let t = "Step 4/7: Roughing Chamber";
         let target = set.turbo_start_max_mbar;
-        self.publish(st, t, 0.18, &format!("Roughing through the turbo, waiting for ≤ {}", fmt(target)));
+        self.publish(st, t, 0.18, &format!("Roughing through the turbo, waiting for ≤ {}{}", fmt(target), on_gauges(set)));
         self.wait_until(set.roughing_timeout_s, st, t, 0.18, 0.45,
             "Roughing timed out — check for a leak or the scroll pump", || async {
-                Ok(hw.read_chamber().await?.is_some_and(|p| p <= target))
+                roughed(hw, set, target).await
             }).await?;
 
         let t = "Step 5/7: Starting Turbo Pump";
@@ -181,11 +197,11 @@ impl Sequencer {
 
         let t = "Step 3/7: Roughing Chamber";
         let target = set.turbo_start_max_mbar;
-        self.publish(st, t, 0.15, &format!("Roughing — waiting for ≤ {target} mbar"));
+        self.publish(st, t, 0.15, &format!("Roughing — waiting for ≤ {}{}", fmt(target), on_gauges(&set)));
         interlock::set_valve(hw, &set, Valve::Roughing, true).await?;
         self.wait_until(set.roughing_timeout_s, st, t, 0.15, 0.45,
             "Roughing timed out — check for a leak or the scroll pump", || async {
-                Ok(hw.read_chamber().await?.is_some_and(|p| p <= target))
+                roughed(hw, &set, target).await
             }).await?;
 
         let t = "Step 4/7: Starting Turbo Pump";

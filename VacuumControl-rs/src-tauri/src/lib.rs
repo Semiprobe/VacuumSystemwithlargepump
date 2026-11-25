@@ -115,6 +115,7 @@ async fn run_poll_loop(app: tauri::AppHandle) {
         };
 
         let chamber = hw.read_chamber().await;
+        let foreline = hw.read_foreline().await;
         let turbo   = hw.read_turbo().await;
         let outputs = hw.outputs();
 
@@ -147,6 +148,10 @@ async fn run_poll_loop(app: tauri::AppHandle) {
                 Ok(p)  => s.chamber_mbar = *p,
                 Err(e) => { s.chamber_mbar = None; s.last_error = Some(format!("Gauge: {e}")); }
             }
+            match &foreline {
+                Ok(p)  => s.foreline_mbar = *p,
+                Err(e) => { s.foreline_mbar = None; s.last_error = Some(format!("Foreline gauge: {e}")); }
+            }
             match &turbo {
                 Ok(t) => {
                     s.turbo_speed_pct = t.speed_pct;
@@ -163,6 +168,7 @@ async fn run_poll_loop(app: tauri::AppHandle) {
             s.outputs = outputs;
             let snap = Snapshot {
                 chamber_mbar:  s.chamber_mbar,
+                foreline_mbar: s.foreline_mbar,
                 speed_pct:     s.turbo_speed_pct,
                 turbo_powered: s.turbo_powered,
                 out:           outputs,
@@ -176,6 +182,7 @@ async fn run_poll_loop(app: tauri::AppHandle) {
                 gate:     set.fitted(Valve::Gate),
                 vent:     set.fitted(Valve::Vent),
                 scroll_manual: set.scroll_control == ScrollControl::Manual,
+                foreline: set.has_foreline(),
             };
             s.semiserver = (!set.demo_mode && set.uses_stage_valves()).then(|| st.link.is_connected());
             st.csv.log_row(&s);
