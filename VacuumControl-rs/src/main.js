@@ -19,6 +19,7 @@ import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { createTrend } from './trend.js';
 import { createSchematic } from './schematic.js';
+import { openAgcPanel } from './agc-panel.js';
 
 const root = document.getElementById('app');
 root.className = 'container';
@@ -30,6 +31,7 @@ root.innerHTML = `
       <span class="mode-badge" id="server-badge" style="display:none"></span>
       <span class="mode-badge" id="mode-badge">—</span>
       <button class="header-btn" id="btn-theme" title="Switch light / dark">&#9680; Light</button>
+      <button class="header-btn" id="btn-agc" title="The AGC-100 gauge controller's front panel, worked from the PC">◉ AGC-100</button>
       <button class="header-btn" id="btn-settings" title="Settings">⚙ Settings</button>
     </div>
   </div>
@@ -368,6 +370,7 @@ $('btn-theme').addEventListener('click', () => {
 });
 
 $('btn-settings').addEventListener('click', openSettings);
+$('btn-agc').addEventListener('click', () => openAgcPanel({ log }));
 async function openSettings() {
   let s, ports = [];
   try {

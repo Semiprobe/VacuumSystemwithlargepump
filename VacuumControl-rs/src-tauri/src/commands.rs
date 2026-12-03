@@ -152,6 +152,34 @@ pub async fn set_scroll(on: bool, state: State<'_, AppState>) -> Result<(), Stri
     interlock::set_scroll(&*hw, &set, on).await.map_err(|e| e.to_string())
 }
 
+/// AGC-100 mnemonics the AGC-100 screen may read.
+const AGC_READ: [&str; 9] = ["PR1", "SPS", "TID", "AYT", "ERR", "RHR", "TMP", "TLC", "BAU"];
+/// ...and may also set. Not BAU: a new baud rate would cut the app off.
+const AGC_SET: [&str; 26] = [
+    "UNI", "SP1", "SP2", "DCD", "DGS", "FIL", "GAS", "COR", "HVC", "EUM", "FUM", "FSR", "OFS",
+    "SC1", "PRE", "ERA", "DCB", "BAL", "DCS", "DCC", "LNG", "FMT", "EVA", "LOC", "SAV", "RES",
+];
+
+/// The AGC-100 screen: one mnemonic to the gauge controller (or the
+/// simulated one in demo mode), with `args` when setting a parameter.
+#[tauri::command]
+pub async fn agc_command(mnemonic: String, args: Option<String>, state: State<'_, AppState>) -> Result<String, String> {
+    let m = mnemonic.trim().to_ascii_uppercase();
+    let settable = AGC_SET.contains(&m.as_str());
+    if !settable && !AGC_READ.contains(&m.as_str()) {
+        return Err(format!("{m} is not available from this screen"));
+    }
+    let args = args.map(|a| a.trim().to_string()).filter(|a| !a.is_empty());
+    if let Some(a) = &args {
+        if !settable { return Err(format!("{m} can only be read")); }
+        if !a.chars().all(|c| c.is_ascii_alphanumeric() || ".,+-:".contains(c)) {
+            return Err(format!("Invalid value for {m}: {a}"));
+        }
+    }
+    let (hw, _) = state.snapshot();
+    hw.agc(&m, args.as_deref()).await.map_err(|e| e.to_string())
+}
+
 #[derive(Clone, Copy)]
 enum Run { PumpDown, Vent }
 

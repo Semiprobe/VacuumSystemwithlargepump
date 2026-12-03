@@ -119,4 +119,10 @@ pub trait Hardware: Send + Sync {
     async fn set_valve(&self,  valve: Valve, open: bool) -> Result<()>;
     async fn set_turbo(&self,  on: bool)                 -> Result<()>;
     async fn set_scroll(&self, on: bool)                 -> Result<()>;
+
+    /// AGC-100 screen: sends one mnemonic (with `args` when setting a
+    /// parameter) and returns the controller's reply.
+    async fn agc(&self, _mnemonic: &str, _args: Option<&str>) -> Result<String> {
+        anyhow::bail!("No AGC-100 gauge controller is connected")
+    }
 }

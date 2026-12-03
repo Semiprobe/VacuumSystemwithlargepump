@@ -6,7 +6,7 @@
 //! The timings are shortened so a full pumpdown takes a couple of minutes.
 
 use super::{Hardware, Outputs, TurboReading, Valve};
-use crate::settings::Settings;
+use crate::settings::{GaugeType, Settings};
 use crate::state::TurboState;
 use anyhow::{bail, Result};
 use async_trait::async_trait;
@@ -31,6 +31,9 @@ struct DemoInner {
     fitted:        [bool; 4],
     /// Soft start (Settings): the turbo runs up several times more slowly.
     soft_start:    bool,
+    /// Settings name an AGC-100 (not an XGS-600) as the gauge controller.
+    agc_fitted:    bool,
+    agc:           DemoAgc,
 }
 
 #[derive(Clone)]
@@ -52,6 +55,8 @@ impl DemoHardware {
                 out:           Outputs::default(),
                 fitted:        Valve::ALL.map(|v| set.fitted(v)),
                 soft_start:    set.turbo_soft_start,
+                agc_fitted:    set.gauge_type == GaugeType::Agc100,
+                agc:           DemoAgc::new(),
             })),
         }
     }
@@ -175,5 +180,193 @@ impl Hardware for DemoHardware {
         self.tick();
         self.inner.lock().unwrap().out.scroll_on = on;
         Ok(())
+    }
+
+    async fn agc(&self, mnemonic: &str, args: Option<&str>) -> Result<String> {
+        self.tick();
+        let mut s = self.inner.lock().unwrap();
+        if !s.agc_fitted { bail!("The gauge controller in Settings is an XGS-600, not an AGC-100"); }
+        let mbar = 10f64.powf(s.log_pressure);
+        s.agc.command(mnemonic, args, mbar)
+    }
+}
+
+// ── Simulated AGC-100 (for the AGC-100 screen) ─────────────────────────────
+// Answers the same mnemonics as the real unit (manual tqna96e1, ch. 5) with
+// an FRG-700 gauge on it: the reading is the simulated chamber pressure in
+// the controller's unit, and the two switching functions follow it.
+
+/// mbar per unit for UNI 0..4 (5 = volt, handled separately).
+const AGC_UNIT_MBAR: [f64; 5] = [1.0, 1.333_224, 0.01, 1.333_224e-3, 1.0];
+
+struct DemoAgc {
+    unit:   u8,
+    /// Switching functions: mode (0 off, 1 on, 2 channel 1), low and high
+    /// threshold in mbar.
+    sp:     [(u8, f64, f64); 2],
+    relay:  [bool; 2],
+    /// Plain settings, stored as sent: mnemonic -> value.
+    params: Vec<(&'static str, String)>,
+}
+
+/// (mnemonic, factory value, highest allowed value)
+const AGC_PLAIN: [(&str, &str, u32); 12] = [
+    ("DCD", "0", 4), ("FIL", "2", 3), ("GAS", "0", 7), ("ERA", "0", 2),
+    ("DCB", "0", 10), ("BAL", "100", 100), ("DCS", "0", 6), ("DCC", "50", 100),
+    ("LNG", "0", 2), ("FMT", "0", 1), ("EVA", "0", 1), ("LOC", "0", 1),
+];
+
+impl DemoAgc {
+    fn new() -> Self {
+        Self {
+            unit:   4, // hPa, the factory setting
+            sp:     [(0, 1.0e-3, 1.0e-2), (0, 1.0e-6, 1.0e-5)],
+            relay:  [false; 2],
+            params: AGC_PLAIN.iter().map(|(m, v, _)| (*m, v.to_string())).collect(),
+        }
+    }
+
+    /// A pressure in mbar in the current unit (FRG-700 output voltage for "volt").
+    fn to_unit(&self, mbar: f64) -> f64 {
+        if self.unit == 5 { (mbar.log10() + 11.33) / 1.667 } else { mbar / AGC_UNIT_MBAR[self.unit as usize] }
+    }
+
+    fn from_unit(&self, v: f64) -> f64 {
+        if self.unit == 5 { 10f64.powf(1.667 * v - 11.33) } else { v * AGC_UNIT_MBAR[self.unit as usize] }
+    }
+
+    fn update_relays(&mut self, mbar: f64) {
+        for i in 0..2 {
+            let (mode, low, high) = self.sp[i];
+            self.relay[i] = match mode {
+                0 => false,
+                1 => true,
+                _ if mbar < low => true,
+                _ if mbar > high => false,
+                _ => self.relay[i],
+            };
+        }
+    }
+
+    fn command(&mut self, mnemonic: &str, args: Option<&str>, mbar: f64) -> Result<String> {
+        self.update_relays(mbar);
+        let nak = || anyhow::anyhow!("AGC-100 refused {mnemonic} (NAK)");
+        match (mnemonic, args) {
+            ("PR1", None) => {
+                let (status, shown) = if mbar < 5.0e-9 { (1, 5.0e-9) } else { (0, mbar.min(1000.0)) };
+                Ok(format!("{status},{}", agc_exp(self.to_unit(shown))))
+            }
+            ("SPS", None) => Ok(format!("{},{}", self.relay[0] as u8, self.relay[1] as u8)),
+            ("TID", None) => Ok("FRG70x".into()),
+            ("AYT", None) => Ok("AGC-100,AGC100,DEMO-0001,1.00,1.0".into()),
+            ("ERR", None) => Ok("0000".into()),
+            ("RHR", None) => Ok("1234".into()),
+            ("TMP", None) => Ok("31".into()),
+            ("TLC", None) => Ok("0".into()),
+            ("BAU", None) => Ok("4".into()),
+            ("RES", _) => Ok("0".into()),
+            ("UNI", a) => {
+                if let Some(a) = a {
+                    let u: u8 = a.trim().parse().map_err(|_| nak())?;
+                    if u > 5 { return Err(nak()); }
+                    self.unit = u;
+                }
+                Ok(self.unit.to_string())
+            }
+            ("SP1" | "SP2", a) => {
+                let i = if mnemonic == "SP1" { 0 } else { 1 };
+                if let Some(a) = a {
+                    let f: Vec<&str> = a.split(',').map(str::trim).collect();
+                    let mode: u8 = f.first().and_then(|v| v.parse().ok()).filter(|m| *m <= 2).ok_or_else(nak)?;
+                    let (mut low, mut high) = (self.sp[i].1, self.sp[i].2);
+                    if f.len() == 3 {
+                        low  = self.from_unit(f[1].parse().map_err(|_| nak())?);
+                        high = self.from_unit(f[2].parse().map_err(|_| nak())?);
+                    }
+                    // The upper threshold must be at least 10 % above the lower.
+                    if !(high >= low * 1.1) || low <= 0.0 { return Err(nak()); }
+                    self.sp[i] = (mode, low, high);
+                    self.update_relays(mbar);
+                }
+                let (mode, low, high) = self.sp[i];
+                Ok(format!("{mode},{},{}", agc_exp(self.to_unit(low)), agc_exp(self.to_unit(high))))
+            }
+            ("COR", a) => {
+                let i = self.params.iter().position(|(m, _)| *m == "COR");
+                let current = i.map(|i| self.params[i].1.clone()).unwrap_or_else(|| "1.000".into());
+                if let Some(a) = a {
+                    let v: f64 = a.trim().parse().map_err(|_| nak())?;
+                    if !(0.1..=10.0).contains(&v) { return Err(nak()); }
+                    let v = format!("{v:.3}");
+                    match i { Some(i) => self.params[i].1 = v.clone(), None => self.params.push(("COR", v.clone())) }
+                    return Ok(format!("{v},{v},{v}"));
+                }
+                Ok(format!("{current},{current},{current}"))
+            }
+            ("SAV", Some(a)) => {
+                if a.trim() == "0" { *self = DemoAgc::new(); }
+                Ok(String::new())
+            }
+            (m, a) => {
+                // An FRG-700 has no degas, emission, filament or offset settings.
+                let Some(&(_, _, max)) = AGC_PLAIN.iter().find(|(p, _, _)| *p == m) else { return Err(nak()) };
+                let i = self.params.iter().position(|(p, _)| *p == m).ok_or_else(nak)?;
+                if let Some(a) = a {
+                    let v: u32 = a.trim().parse().map_err(|_| nak())?;
+                    if v > max { return Err(nak()); }
+                    self.params[i].1 = v.to_string();
+                }
+                Ok(self.params[i].1.clone())
+            }
+        }
+    }
+}
+
+/// A value in the AGC-100's exponential format, "1.2340E-03".
+fn agc_exp(v: f64) -> String {
+    if v == 0.0 || !v.is_finite() { return "0.0000E+00".into(); }
+    let exp = v.abs().log10().floor() as i32;
+    let mut mant = v / 10f64.powi(exp);
+    let mut exp = exp;
+    if (mant.abs() * 10_000.0).round() >= 100_000.0 { mant /= 10.0; exp += 1; }
+    format!("{mant:.4}E{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exp_format_matches_the_manual() {
+        assert_eq!(agc_exp(1.0e-9), "1.0000E-09");
+        assert_eq!(agc_exp(968.0), "9.6800E+02");
+        assert_eq!(agc_exp(0.234), "2.3400E-01");
+        assert_eq!(agc_exp(9.99999), "1.0000E+01");
+    }
+
+    #[test]
+    fn demo_agc_units_setpoints_and_refusals() {
+        let mut a = DemoAgc::new();
+        assert_eq!(a.command("UNI", None, 1.0).unwrap(), "4");
+        // 1 mbar shown in Torr.
+        a.command("UNI", Some("1"), 1.0).unwrap();
+        let pr = a.command("PR1", None, 1.0).unwrap();
+        assert!(pr.starts_with("0,7.50"), "{pr}");
+        // Setpoint 1 on channel 1, 1e-3 .. 1e-2 Torr: on below, holds between, off above.
+        a.command("SP1", Some("2,1.0E-3,1.0E-2"), 1.0).unwrap();
+        assert_eq!(a.command("SPS", None, 1.0e-4).unwrap(), "1,0");
+        assert_eq!(a.command("SPS", None, 5.0e-3).unwrap(), "1,0");
+        assert_eq!(a.command("SPS", None, 1.0).unwrap(), "0,0");
+        // Upper threshold not above the lower: refused, as the unit does.
+        assert!(a.command("SP2", Some("2,1.0E-3,1.0E-3"), 1.0).is_err());
+        // An FRG-700 has no degas; a value out of range is refused.
+        assert!(a.command("DGS", None, 1.0).is_err());
+        assert!(a.command("FIL", Some("9"), 1.0).is_err());
+        assert_eq!(a.command("FIL", Some("3"), 1.0).unwrap(), "3");
+        // Factory settings put the unit back to hPa.
+        a.command("SAV", Some("0"), 1.0).unwrap();
+        assert_eq!(a.command("UNI", None, 1.0).unwrap(), "4");
+        assert_eq!(a.command("FIL", None, 1.0).unwrap(), "2");
     }
 }

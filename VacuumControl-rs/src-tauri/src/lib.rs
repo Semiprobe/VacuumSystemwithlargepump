@@ -99,6 +99,7 @@ pub fn run() {
             commands::start_pump_down,
             commands::start_vent,
             commands::emergency_stop,
+            commands::agc_command,
         ])
         .run(tauri::generate_context!())
         .expect("Vacuum Control failed to start");

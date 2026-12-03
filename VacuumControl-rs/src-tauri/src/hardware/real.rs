@@ -47,7 +47,7 @@ use crate::state::TurboState;
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
 use serialport::SerialPort;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Relaxed, SeqCst}};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -225,15 +225,23 @@ fn read_line(p: &mut Box<dyn SerialPort>, limit: Duration) -> Result<String> {
 
 fn agc_query(port: &Port, mnemonic: &str) -> Result<String> {
     let mut p = port.lock().unwrap();
+    agc_exchange(&mut p, mnemonic, true)?.ok_or_else(|| anyhow!("AGC-100: no reply to {mnemonic}"))
+}
+
+/// Sends `text` (a mnemonic, with ",parameters" when setting one), waits for
+/// the acknowledgement and, when `enquire`, sends ENQ and returns the reply.
+/// A setting may not send a reply: that gives `None`.
+fn agc_exchange(p: &mut Box<dyn SerialPort>, text: &str, enquire: bool) -> Result<Option<String>> {
+    let mnemonic = text.split(',').next().unwrap_or(text);
     let _ = p.clear(serialport::ClearBuffer::Input);
     p.write_all(&[ETX])?; // clears the gauge controller's input buffer
-    p.write_all(format!("{mnemonic}\r\n").as_bytes())?;
+    p.write_all(format!("{text}\r\n").as_bytes())?;
     p.flush()?;
     // Skip any streamed measurement lines still arriving.
     let start = Instant::now();
     loop {
         let left = Duration::from_millis(800).saturating_sub(start.elapsed());
-        let line = read_line(&mut p, left)
+        let line = read_line(p, left)
             .map_err(|_| anyhow!("AGC-100: no acknowledgement to {mnemonic}"))?;
         match line.as_bytes().first() {
             Some(&ACK) => break,
@@ -241,9 +249,10 @@ fn agc_query(port: &Port, mnemonic: &str) -> Result<String> {
             _ => continue,
         }
     }
+    if !enquire { return Ok(None); }
     p.write_all(&[0x05])?; // ENQ
     p.flush()?;
-    read_line(&mut p, Duration::from_millis(800))
+    Ok(read_line(p, Duration::from_millis(800)).ok())
 }
 
 /// mbar per unit of the AGC-100's current unit.
@@ -403,8 +412,13 @@ pub struct RealHardware {
     nominal_hz:  Mutex<Option<f64>>,
     scroll:      Option<Port>,
     gauge:       Port,
-    /// AGC-100: mbar per unit of its display unit, read once.
-    agc_factor:  Mutex<Option<f64>>,
+    /// AGC-100: mbar per unit of its display unit, and the `agc_gen` it
+    /// was read at.
+    agc_factor:  Mutex<Option<(u64, f64)>>,
+    /// Bumped (with the port held) whenever the AGC-100 screen may have
+    /// changed the unit, so a reading in the new unit is never scaled with
+    /// the old factor.
+    agc_gen:     Arc<AtomicU64>,
     foreline:    Option<ForelineReader>,
     /// The first foreline reading has been logged (shows how it was read).
     foreline_logged: AtomicBool,
@@ -450,6 +464,7 @@ impl RealHardware {
             scroll,
             gauge,
             agc_factor: Mutex::new(None),
+            agc_gen:    Arc::new(AtomicU64::new(0)),
             foreline,
             foreline_logged: AtomicBool::new(false),
             link,
@@ -517,17 +532,24 @@ impl Hardware for RealHardware {
         let port = self.gauge.clone();
         match self.set.gauge_type {
             GaugeType::Agc100 => {
-                let known = *self.agc_factor.lock().unwrap();
-                let factor = match known {
-                    Some(f) => f,
-                    None => {
-                        let p = port.clone();
-                        let f = blocking(move || agc_unit_factor(&p)).await?;
-                        *self.agc_factor.lock().unwrap() = Some(f);
-                        f
-                    }
-                };
-                Ok(blocking(move || agc_read(&port)).await?.map(|v| v * factor))
+                for _ in 0..3 {
+                    let gen = self.agc_gen.load(SeqCst);
+                    let known = *self.agc_factor.lock().unwrap();
+                    let factor = match known {
+                        Some((g, f)) if g == gen => f,
+                        _ => {
+                            let p = port.clone();
+                            let f = blocking(move || agc_unit_factor(&p)).await?;
+                            *self.agc_factor.lock().unwrap() = Some((gen, f));
+                            f
+                        }
+                    };
+                    let p = port.clone();
+                    let value = blocking(move || agc_read(&p)).await?;
+                    // The unit changed meanwhile: read again in the new unit.
+                    if self.agc_gen.load(SeqCst) == gen { return Ok(value.map(|v| v * factor)); }
+                }
+                bail!("AGC-100: its pressure unit kept changing")
             }
             GaugeType::Xgs600 => {
                 let all = blocking(move || xgs_read_all(&port)).await?;
@@ -535,6 +557,30 @@ impl Hardware for RealHardware {
                 let unit: PressureUnit = self.set.gauge_unit;
                 Ok(all.get(index).copied().flatten().map(|v| v * unit.to_mbar()))
             }
+        }
+    }
+
+    async fn agc(&self, mnemonic: &str, args: Option<&str>) -> Result<String> {
+        if self.set.gauge_type != GaugeType::Agc100 {
+            bail!("The gauge controller in Settings is an XGS-600, not an AGC-100");
+        }
+        let text = match args { Some(a) => format!("{mnemonic},{a}"), None => mnemonic.to_string() };
+        // A new unit (or the factory settings, which reset it) changes what
+        // the chamber reading must be scaled by.
+        let unit_change = args.is_some() && (mnemonic == "UNI" || mnemonic == "SAV");
+        // SAV only acknowledges; everything else answers ENQ.
+        let enquire = mnemonic != "SAV";
+        let (port, gen) = (self.gauge.clone(), self.agc_gen.clone());
+        let reply = blocking(move || {
+            let mut p = port.lock().unwrap();
+            let r = agc_exchange(&mut p, &text, enquire);
+            if unit_change { gen.fetch_add(1, SeqCst); }
+            r
+        }).await?;
+        match reply {
+            Some(r) => Ok(r),
+            None if args.is_some() || !enquire => Ok(String::new()),
+            None => bail!("AGC-100: no reply to {mnemonic}"),
         }
     }
 
